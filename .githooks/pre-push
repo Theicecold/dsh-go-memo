@@ -1,0 +1,13 @@
+#!/bin/sh
+# 推之前先跑测试：测试不过就不让推（免费私有仓没有分支保护，用这个替代）。
+# 只在推「非标签」时跑，避免 `git push --tags` 再跑一遍。
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$local_ref" in
+    refs/tags/*) continue ;;
+  esac
+  echo "pre-push: 跑测试（$(basename "$local_ref")）…"
+  node test/smoke.mjs || { echo "pre-push: 冒烟测试失败，已阻止推送"; exit 1; }
+  node test/graph.mjs || { echo "pre-push: 主题/图谱测试失败，已阻止推送"; exit 1; }
+  break
+done
+echo "pre-push: 测试通过"

@@ -31,6 +31,11 @@ git config credential.helper store      # 明文存到 ~/.git-credentials（手�
 - **私有仓库更稳**：`data/` 已在 `.gitignore` 里，但 `notes.jsonl` 之类的私人内容不要提交；
   如果哪天要提交样例，先脱敏。
 
+## 本地护栏（替代分支保护）
+
+免费私有仓不支持分支保护，所以用 git 钩子替代：`.githooks/pre-push` 会在每次推送前跑测试，
+失败就拦住（`git config core.hooksPath .githooks` 已设置，克隆后需要执行一次）。
+
 ## 每次发版
 
 ```bash

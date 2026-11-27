@@ -36,9 +36,21 @@ try {
 // 1) 本地发版（含 commit + tag）
 run(process.execPath, [path.join(root, 'scripts', 'release.mjs'), want, summary])
 
-// 2) 推代码与标签
-run('git', ['push', 'origin', 'HEAD'])
-run('git', ['push', '--tags'])
+// 2) 推代码与标签（手机网络到 GitHub 经常抖，失败自动重试 3 次）
+function pushWithRetry(args, label) {
+  for (let i = 1; i <= 3; i += 1) {
+    try {
+      run('git', args)
+      return
+    } catch {
+      console.warn(`
+${label} 第 ${i} 次失败（网络抖动？），重试…`)
+      if (i === 3) throw new Error(`${label} 连续 3 次失败，本地 commit 与 tag 已保留，稍后手动 git push 即可`)
+    }
+  }
+}
+pushWithRetry(['push', 'origin', 'HEAD'], '推送代码')
+pushWithRetry(['push', '--tags'], '推送标签')
 
 // 3) 发 Release
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
