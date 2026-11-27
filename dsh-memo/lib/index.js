@@ -6,7 +6,24 @@
 //
 // 扩展点：ctx.on('session/event')、ctx.on('system-prompt/assemble')、
 //         ctx.tools.register、ctx.inject(['dshGo'])（面板）。
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex, recordHits } from './store.js'
+
+/** 取 schemastery（软链安装下裸导入会失败，逐级回落）。 */
+async function loadSchema() {
+  try {
+    return (await import('@deepseek-ai/schemastery')).default
+  } catch {}
+  for (const anchor of [process.argv[1], '/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'].filter(Boolean)) {
+    try {
+      const p = createRequire(anchor).resolve('@deepseek-ai/schemastery')
+      return (await import(pathToFileURL(p).href)).default
+    } catch {}
+  }
+  return undefined
+}
+const z = await loadSchema()
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
 import { catalog } from './db.js'
@@ -18,6 +35,21 @@ export const inject = ['tools']
 // 设置只有一处：App 内「记忆本」面板 → 设置。
 // 这里不再导出 schemastery Config —— 那是「插件详情页也出现一张表单」的原因，
 // 两处都能改最容易互相覆盖。配置值由 loadConfig() 从 config.json 与默认值合并。
+
+/**
+ * 插件详情页里那张「设置」表单就是照这个 schema 画的。
+ * 记忆的浏览/筛选/分类不在这里——那属于「记忆本」面板（全部功能里），
+ * 详情页只放配置，避免详情页变成一屏数据。
+ */
+export const Config = z?.object({
+  enabled: z.boolean().default(true).description('总开关：关掉后既不自动注入，也不再记录'),
+  autoInject: z.boolean().default(true).description('自动注入：回答前自动把命中的记忆递给我'),
+  recallLimit: z.number().min(1).max(10).step(1).default(4).description('每轮最多注入几条'),
+  injectBudget: z.number().min(120).max(2000).step(20).default(520).description('注入文本的字符上限'),
+  minQueryChars: z.number().min(1).max(50).step(1).default(6).description('最短提问长度：太短就不翻记忆'),
+  expireDays: z.number().min(0).max(3650).step(10).default(0).description('自动淡忘天数：0 = 不淡忘'),
+  archiveEvery: z.number().min(0).max(100).step(1).default(12).description('每多少轮提醒一次归档，0 = 关'),
+})
 
 export { DEFAULTS }
 
