@@ -499,7 +499,7 @@ function tagsView() {
   }
 }
 
-/** 首页：只有三个入口，不铺列表——插件详情页点开先看到这个。 */
+/** 首页：详情页里只占一行「记忆列表与筛选」，点进去才是列表。 */
 function homeView() {
   const all = readNotes().filter((n) => !n.deleted)
   const tags = new Set()
@@ -507,24 +507,18 @@ function homeView() {
   return {
     v: 2,
     type: 'stack',
-    title: '记忆本',
     children: [
-      { type: 'text', text: `共 ${all.length} 条 · ${tags.size} 个分类`, tone: 'muted' },
-      {
-        type: 'actions',
-        items: [
-          { label: '记忆列表', action: 'open-list', style: 'primary' },
-          { label: '设置', action: 'open-settings' },
-        ],
-      },
       {
         type: 'list',
         items: [
-          { title: '按时间筛选', subtitle: ui.range === 'all' ? '全部时间' : ui.range === '7d' ? '近 7 天' : '近 30 天', action: { id: 'range', args: { next: ui.range === 'all' ? '7d' : ui.range === '7d' ? '30d' : 'all' } } },
-          { title: '按分类筛选', subtitle: ui.tag ? `当前：${ui.tag}` : `${tags.size} 个分类`, action: 'pick-tag' },
+          {
+            title: '记忆列表与筛选',
+            subtitle: `${all.length} 条 · ${tags.size} 个分类`,
+            icon: 'note',
+            action: 'open-list',
+          },
         ],
       },
-      { type: 'text', text: '长按我的回复可以「记到记忆本」；列表里点一条只查看，不会删。', tone: 'muted' },
     ],
   }
 }

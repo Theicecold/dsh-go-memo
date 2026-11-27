@@ -30,8 +30,8 @@
         {
           "id": "memo",
           "title": {
-            "zh": "记忆本",
-            "en": "Memory"
+            "zh": "记忆与筛选",
+            "en": "Memories"
           },
           "icon": "note",
           "placement": [
