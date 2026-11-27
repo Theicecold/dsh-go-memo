@@ -30,7 +30,7 @@ const BOUNDS = {
 }
 
 /** 面板内部状态（进程内存，不落盘）。 */
-const ui = { mode: 'list', openId: '', confirm: '', query: '', range: 'all', tag: '' }
+const ui = { mode: 'home', openId: '', confirm: '', query: '', range: 'all', tag: '' }
 
 /** 版本从本包 package.json 读，别再硬编码（曾被写死成 0.2.1，跟实际版本对不上）。 */
 function readVersion() {
@@ -188,12 +188,25 @@ export function installPanel(ctx) {
     // ── 只有一个面板：列表 / 详情 / 设置 三种状态 ──────────────
     // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
     ctx.dshGo.panel('memo', {
-      view: () => (ui.mode === 'detail' ? detailView() : ui.mode === 'settings' ? settingsView() : ui.mode === 'tags' ? tagsView() : listView()),
+      view: () =>
+        ui.mode === 'list'
+          ? listView()
+          : ui.mode === 'detail'
+            ? detailView()
+            : ui.mode === 'settings'
+              ? settingsView()
+              : ui.mode === 'tags'
+                ? tagsView()
+                : homeView(),
       data: (scope, emit) => {
         emit({ ...readConfig(), newTag: '' })
         return () => {}
       },
       actions: {
+        'open-list': () => {
+          ui.mode = 'list'
+          return { refresh: true }
+        },
         range: (scope, event) => {
           const next = event?.value?.next || 'all'
           ui.range = ['all', '7d', '30d'].includes(next) ? next : 'all'
@@ -245,12 +258,12 @@ export function installPanel(ctx) {
           return { refresh: true }
         },
         back: () => {
-          ui.mode = 'list'
+          ui.mode = 'home'
           ui.confirm = ''
           return { refresh: true }
         },
         'back-from-settings': () => {
-          ui.mode = 'list'
+          ui.mode = 'home'
           return { refresh: true }
         },
         // 作废：第一次只进确认态
@@ -482,6 +495,36 @@ function tagsView() {
       { type: 'text', text: '分类就是记忆的标签，点一个只看这一类', tone: 'muted' },
       { type: 'list', items },
       { type: 'actions', items: [{ label: '返回列表', action: 'back', style: 'primary' }] },
+    ],
+  }
+}
+
+/** 首页：只有三个入口，不铺列表——插件详情页点开先看到这个。 */
+function homeView() {
+  const all = readNotes().filter((n) => !n.deleted)
+  const tags = new Set()
+  for (const n of all) for (const t of n.tags || []) tags.add(t)
+  return {
+    v: 2,
+    type: 'stack',
+    title: '记忆本',
+    children: [
+      { type: 'text', text: `共 ${all.length} 条 · ${tags.size} 个分类`, tone: 'muted' },
+      {
+        type: 'actions',
+        items: [
+          { label: '记忆列表', action: 'open-list', style: 'primary' },
+          { label: '设置', action: 'open-settings' },
+        ],
+      },
+      {
+        type: 'list',
+        items: [
+          { title: '按时间筛选', subtitle: ui.range === 'all' ? '全部时间' : ui.range === '7d' ? '近 7 天' : '近 30 天', action: { id: 'range', args: { next: ui.range === 'all' ? '7d' : ui.range === '7d' ? '30d' : 'all' } } },
+          { title: '按分类筛选', subtitle: ui.tag ? `当前：${ui.tag}` : `${tags.size} 个分类`, action: 'pick-tag' },
+        ],
+      },
+      { type: 'text', text: '长按我的回复可以「记到记忆本」；列表里点一条只查看，不会删。', tone: 'muted' },
     ],
   }
 }
