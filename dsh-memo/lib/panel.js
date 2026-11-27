@@ -30,7 +30,7 @@ const BOUNDS = {
 }
 
 /** 面板内部状态（进程内存，不落盘）。 */
-const ui = { mode: 'list', openId: '', confirm: '', query: '' }
+const ui = { mode: 'list', openId: '', confirm: '', query: '', range: 'all', tag: '' }
 
 /** 版本从本包 package.json 读，别再硬编码（曾被写死成 0.2.1，跟实际版本对不上）。 */
 function readVersion() {
@@ -188,12 +188,44 @@ export function installPanel(ctx) {
     // ── 只有一个面板：列表 / 详情 / 设置 三种状态 ──────────────
     // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
     ctx.dshGo.panel('memo', {
-      view: () => (ui.mode === 'detail' ? detailView() : ui.mode === 'settings' ? settingsView() : listView()),
+      view: () => (ui.mode === 'detail' ? detailView() : ui.mode === 'settings' ? settingsView() : ui.mode === 'tags' ? tagsView() : listView()),
       data: (scope, emit) => {
-        emit(readConfig())
+        emit({ ...readConfig(), newTag: '' })
         return () => {}
       },
       actions: {
+        range: (scope, event) => {
+          const next = event?.value?.next || 'all'
+          ui.range = ['all', '7d', '30d'].includes(next) ? next : 'all'
+          return { refresh: true }
+        },
+        'pick-tag': () => {
+          ui.mode = 'tags'
+          return { refresh: true }
+        },
+        'set-tag': (scope, event) => {
+          ui.tag = String(event?.value?.tag || '')
+          ui.mode = 'list'
+          return { refresh: true }
+        },
+        'clear-filter': () => {
+          ui.range = 'all'
+          ui.tag = ''
+          ui.query = ''
+          return { refresh: true }
+        },
+        'add-tag': (scope, event) => {
+          const v = formValues(event)
+          const tag = String(v?.newTag ?? v?.value ?? '').trim().slice(0, 12)
+          if (!tag) return { toast: '先写分类名' }
+          const note = findNote(ui.openId)
+          if (!note) return { toast: '这条记忆找不到了' }
+          const list = readNotes()
+          const target = list.find((n) => n.id === note.id)
+          target.tags = [...new Set([...(target.tags || []), tag])].slice(0, 8)
+          writeNotes(list)
+          return { toast: `已归入「${tag}」`, refresh: true }
+        },
         'open-settings': () => {
           ui.mode = 'settings'
           ui.confirm = ''
@@ -291,7 +323,14 @@ export function installPanel(ctx) {
 function listView() {
   const all = readNotes()
   const alive = all.filter((n) => !n.deleted)
-  const filtered = ui.query ? all.filter((n) => matches(n, ui.query)) : all
+  const days = ui.range === '7d' ? 7 : ui.range === '30d' ? 30 : 0
+  const since = days ? Date.now() - days * 86400000 : 0
+  const filtered = all.filter((n) => {
+    if (ui.query && !matches(n, ui.query)) return false
+    if (since && Number(n.ts || 0) < since) return false
+    if (ui.tag && !(n.tags || []).includes(ui.tag)) return false
+    return true
+  })
   const recent = filtered.slice(-30).reverse()
   const items = recent.map((n) => ({
     title: clip(n.text, 40),
@@ -304,7 +343,15 @@ function listView() {
     type: 'stack',
     title: '记忆本',
     children: [
-      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条${ui.query ? ` · 搜索「${ui.query}」命中 ${filtered.length} 条` : ''} · 点一条看详情，不会删`, tone: 'muted' },
+      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条 · 当前显示 ${filtered.length} 条${ui.tag ? ` · 分类「${ui.tag}」` : ''}${ui.range !== 'all' ? ` · ${ui.range === '7d' ? '近 7 天' : '近 30 天'}` : ''}`, tone: 'muted' },
+      {
+        type: 'actions',
+        items: [
+          { label: ui.range === 'all' ? '全部时间' : ui.range === '7d' ? '近 7 天' : '近 30 天', action: { id: 'range', args: { next: ui.range === 'all' ? '7d' : ui.range === '7d' ? '30d' : 'all' } } },
+          { label: ui.tag ? `分类：${ui.tag}` : '分类：全部', action: 'pick-tag' },
+          { label: '清空筛选', action: 'clear-filter' },
+        ],
+      },
       {
         type: 'form',
         submit: 'search',
@@ -416,4 +463,25 @@ function settingsView() {
           },
         ],
       })
+}
+
+/** 分类选择页：现有分类 + 「全部」+ 新建入口。 */
+function tagsView() {
+  const notes = readNotes().filter((n) => !n.deleted)
+  const counts = new Map()
+  for (const n of notes) for (const t of n.tags || []) counts.set(t, (counts.get(t) || 0) + 1)
+  const items = [{ title: '全部', subtitle: `${notes.length} 条`, action: { id: 'set-tag', args: { tag: '' } } }]
+  for (const [tag, n] of [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20)) {
+    items.push({ title: tag, subtitle: `${n} 条`, action: { id: 'set-tag', args: { tag } } })
+  }
+  return {
+    v: 2,
+    type: 'stack',
+    title: '按分类筛选',
+    children: [
+      { type: 'text', text: '分类就是记忆的标签，点一个只看这一类', tone: 'muted' },
+      { type: 'list', items },
+      { type: 'actions', items: [{ label: '返回列表', action: 'back', style: 'primary' }] },
+    ],
+  }
 }
