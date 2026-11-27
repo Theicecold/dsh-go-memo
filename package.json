@@ -1,7 +1,7 @@
 {
   "name": "dsh-memo-workspace",
   "private": true,
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "记忆本：dsh-memo（内核）+ local-memo（原生界面）",
   "scripts": {
     "test": "node test/smoke.mjs && node test/graph.mjs",
@@ -10,6 +10,7 @@
     "mine": "node scripts/mine-sessions.mjs",
     "release": "node scripts/release.mjs",
     "ship": "node scripts/ship.mjs",
-    "hooks:install": "node scripts/install-hooks.mjs"
+    "hooks:install": "node scripts/install-hooks.mjs",
+    "distill": "node scripts/distill.mjs"
   }
 }
