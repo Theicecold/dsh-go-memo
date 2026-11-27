@@ -10,36 +10,9 @@
 //   ctx.on('system-prompt/assemble')  组装提示词时注入命中的记忆
 //   ctx.tools.register                四个工具
 //   webServer.register                设置页与接口
-import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
 import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex, recordHits } from './store.js'
 
-/**
- * 取 schemastery。
- *
- * 本包是从工作区软链进 profile 的，Node 解析 import 时会先换成真实路径
- * （/sdcard/...），那里没有 node_modules，裸导入会 ERR_MODULE_NOT_FOUND。
- * 所以先试裸导入，失败就从 profile / 引擎安装里解析，再失败就放弃（插件仍然能跑，
- * 只是详情页没有表单 —— 绝不让「画不出表单」拖垮记忆本身）。
- */
-async function loadSchema() {
-  try {
-    return (await import('@deepseek-ai/schemastery')).default
-  } catch {}
-  const anchors = [
-    process.argv[1],
-    '/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js',
-    `${process.env.DSH_HOME || '/root/.dsh'}/profiles/web/package.json`,
-  ].filter(Boolean)
-  for (const anchor of anchors) {
-    try {
-      const resolved = createRequire(anchor).resolve('@deepseek-ai/schemastery')
-      return (await import(pathToFileURL(resolved).href)).default
-    } catch {}
-  }
-  return undefined
-}
-const z = await loadSchema()
+
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
 import { catalog } from './db.js'
@@ -48,20 +21,9 @@ import { installPanel } from './panel.js'
 export const name = 'dsh-memo'
 export const inject = ['tools']
 
-/**
- * 插件详情页（左侧栏 → 插件 → 本插件）里那张设置表单就是照这个 schema 画的。
- * 字段与原生面板完全一致；两处都能改，**以原生面板写下的 config.json 为准**
- * （表单的值在启动/重载时作为默认值参与合并）。
- */
-export const Config = z?.object({
-  enabled: z.boolean().default(true).description('总开关：关掉后既不自动注入，也不再记录'),
-  autoInject: z.boolean().default(true).description('自动注入：回答前自动把命中的记忆递给我'),
-  recallLimit: z.number().min(1).max(10).step(1).default(4).description('每轮最多注入几条'),
-  injectBudget: z.number().min(120).max(2000).step(20).default(520).description('注入文本的字符上限'),
-  minQueryChars: z.number().min(1).max(50).step(1).default(6).description('最短提问长度：太短的话不去翻记忆'),
-  expireDays: z.number().min(0).max(3650).step(10).default(0).description('自动淡忘天数：超过就不参与注入，0 = 不淡忘'),
-  archiveEvery: z.number().min(0).max(100).step(1).default(12).description('每多少轮用户消息提醒一次「该归档了吗」，0 = 关'),
-})
+// 设置只有一处：App 内「记忆本」面板 → 设置。
+// 这里不再导出 schemastery Config —— 那是「插件详情页也出现一张表单」的原因，
+// 两处都能改最容易互相覆盖。配置值由 loadConfig() 从 config.json 与默认值合并。
 
 export { DEFAULTS }
 
