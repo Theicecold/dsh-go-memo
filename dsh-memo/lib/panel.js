@@ -30,7 +30,7 @@ const BOUNDS = {
 }
 
 /** 面板内部状态（进程内存，不落盘）。 */
-const ui = { mode: 'home', openId: '', confirm: '', query: '', range: 'all', tag: '' }
+const ui = { tab: 'tree', cat: '', openId: '', confirm: '', query: '', range: 'all' }
 
 /** 版本从本包 package.json 读，别再硬编码（曾被写死成 0.2.1，跟实际版本对不上）。 */
 function readVersion() {
@@ -188,23 +188,24 @@ export function installPanel(ctx) {
     // ── 只有一个面板：列表 / 详情 / 设置 三种状态 ──────────────
     // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
     ctx.dshGo.panel('memo', {
-      view: () =>
-        ui.mode === 'list'
-          ? listView()
-          : ui.mode === 'detail'
-            ? detailView()
-            : ui.mode === 'settings'
-              ? settingsView()
-              : ui.mode === 'tags'
-                ? tagsView()
-                : homeView(),
+      view: () => rootView(),
       data: (scope, emit) => {
         emit({ ...readConfig(), newTag: '' })
         return () => {}
       },
       actions: {
-        'open-list': () => {
-          ui.mode = 'list'
+        'set-tab': (scope, event) => {
+          const t = String(event?.value?.tab || 'tree')
+          ui.tab = ['tree', 'graph', 'settings'].includes(t) ? t : 'tree'
+          ui.openId = ''
+          return { refresh: true }
+        },
+        'open-cat': (scope, event) => {
+          ui.cat = String(event?.value?.cat || '')
+          return { refresh: true }
+        },
+        'back-cat': () => {
+          ui.cat = ''
           return { refresh: true }
         },
         range: (scope, event) => {
@@ -258,12 +259,12 @@ export function installPanel(ctx) {
           return { refresh: true }
         },
         back: () => {
-          ui.mode = 'home'
+          ui.openId = ''
           ui.confirm = ''
           return { refresh: true }
         },
         'back-from-settings': () => {
-          ui.mode = 'home'
+          ui.tab = 'tree'
           return { refresh: true }
         },
         // 作废：第一次只进确认态
@@ -333,192 +334,159 @@ export function installPanel(ctx) {
   })
 }
 
-function listView() {
-  const all = readNotes()
-  const alive = all.filter((n) => !n.deleted)
+
+/** 顶部三个页签：目录 / 图谱 / 设置。 */
+function tabBar() {
+  const mk = (id, label) => ({ label: ui.tab === id ? `· ${label}` : label, action: { id: 'set-tab', args: { tab: id } } })
+  return { type: 'actions', items: [mk('tree', '目录'), mk('graph', '图谱'), mk('settings', '设置')] }
+}
+
+function rootView() {
+  if (ui.openId) return detailView()
+  const body = ui.tab === 'graph' ? graphView() : ui.tab === 'settings' ? settingsView() : treeView()
+  return { v: 2, type: 'stack', title: '记忆本', children: [tabBar(), body] }
+}
+
+const dayStr = (ts) => {
+  const d = new Date(ts)
+  const p = (x) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function inRange(note) {
   const days = ui.range === '7d' ? 7 : ui.range === '30d' ? 30 : 0
-  const since = days ? Date.now() - days * 86400000 : 0
-  const filtered = all.filter((n) => {
-    if (ui.query && !matches(n, ui.query)) return false
-    if (since && Number(n.ts || 0) < since) return false
-    if (ui.tag && !(n.tags || []).includes(ui.tag)) return false
-    return true
-  })
-  const recent = filtered.slice(-30).reverse()
-  const items = recent.map((n) => ({
-    title: clip(n.text, 40),
-    subtitle: `${day(n.ts)}${(n.tags || []).length ? ` · ${n.tags.join('/')}` : ''}${n.deleted ? ' · 已作废' : ''}`,
-    icon: n.deleted ? 'archive' : 'note',
+  if (!days) return true
+  return Number(note.ts || 0) >= Date.now() - days * 86400000
+}
+
+/** 目录：分类 → 条目（文件夹式下钻）。 */
+function treeView() {
+  const all = readNotes().filter((n) => !n.deleted)
+  const rangeHint = ui.range === 'all' ? '全部时间' : ui.range === '7d' ? '近 7 天' : '近 30 天'
+  const rangeButton = {
+    type: 'actions',
+    items: [
+      { label: `时间：${rangeHint}`, action: { id: 'range', args: { next: ui.range === 'all' ? '7d' : ui.range === '7d' ? '30d' : 'all' } } },
+      ...(ui.cat ? [{ label: '返回分类', action: 'back-cat' }] : []),
+    ],
+  }
+
+  if (!ui.cat) {
+    const counts = new Map()
+    let untagged = 0
+    for (const n of all) {
+      if (!inRange(n)) continue
+      const tags = n.tags || []
+      if (tags.length === 0) untagged += 1
+      for (const t of tags) counts.set(t, (counts.get(t) || 0) + 1)
+    }
+    const items = []
+    if (untagged) items.push({ title: '未分类', subtitle: `${untagged} 条`, icon: 'folder', action: { id: 'open-cat', args: { cat: '__none' } } })
+    for (const [tag, n] of [...counts.entries()].sort((a, b) => b[1] - a[1])) {
+      items.push({ title: tag, subtitle: `${n} 条`, icon: 'folder', action: { id: 'open-cat', args: { cat: tag } } })
+    }
+    return {
+      v: 2,
+      type: 'stack',
+      children: [
+        rangeButton,
+        items.length ? { type: 'list', items } : { type: 'emptyState', title: '还没有记忆', description: '说「记住…」或长按回复「记到记忆本」' },
+        { type: 'text', text: '点分类进入下一层；点条目看详情，不会删。', tone: 'muted' },
+      ],
+    }
+  }
+
+  const list = all.filter((n) => (ui.cat === '__none' ? (n.tags || []).length === 0 : (n.tags || []).includes(ui.cat)) && inRange(n))
+  const items = list.slice(-40).reverse().map((n) => ({
+    title: String(n.text).slice(0, 42),
+    subtitle: `${dayStr(n.ts)}${(n.tags || []).length ? ` · ${n.tags.join('/')}` : ''}`,
+    icon: 'note',
     action: { id: 'open-note', args: { id: n.id } },
   }))
   return {
     v: 2,
     type: 'stack',
-    title: '记忆本',
     children: [
-      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条 · 当前显示 ${filtered.length} 条${ui.tag ? ` · 分类「${ui.tag}」` : ''}${ui.range !== 'all' ? ` · ${ui.range === '7d' ? '近 7 天' : '近 30 天'}` : ''}`, tone: 'muted' },
-      {
-        type: 'actions',
-        items: [
-          { label: ui.range === 'all' ? '全部时间' : ui.range === '7d' ? '近 7 天' : '近 30 天', action: { id: 'range', args: { next: ui.range === 'all' ? '7d' : ui.range === '7d' ? '30d' : 'all' } } },
-          { label: ui.tag ? `分类：${ui.tag}` : '分类：全部', action: 'pick-tag' },
-          { label: '清空筛选', action: 'clear-filter' },
-        ],
-      },
-      {
-        type: 'form',
-        submit: 'search',
-        submitLabel: '搜',
-        children: [{ type: 'textField', label: '搜索记忆', bind: 'data.query', value: ui.query, placeholder: '关键词，比如 清理 / 中文 / 原生' }],
-      },
-      items.length
-        ? { type: 'list', items }
-        : { type: 'emptyState', title: '还是空的', description: '说一句「记住…」，或长按我的回复选「记到记忆本」' },
-      {
-        type: 'form',
-        submit: 'add',
-        submitLabel: '记下',
-        children: [{ type: 'textField', label: '记一条', bind: 'data.newText', placeholder: '比如：以后插件都先核对加载状态再删' }],
-      },
-      {
-        type: 'actions',
-        items: [
-          { label: '设置', action: 'open-settings' },
-          { label: '导出（复制）', action: 'export' },
-        ],
-      },
+      rangeButton,
+      { type: 'text', text: `${ui.cat === '__none' ? '未分类' : ui.cat}：${list.length} 条`, tone: 'muted' },
+      items.length ? { type: 'list', items } : { type: 'emptyState', title: '这一层是空的' },
     ],
   }
 }
 
-function detailView() {
-  const note = findNote(ui.openId)
-  if (!note) {
+/** 图谱：SVG 关系图 + 邻接表（App 没有力导向组件，静态图 + 表格兜底）。 */
+function graphView() {
+  const notes = readNotes().filter((n) => !n.deleted)
+  const edges = readEdges()
+  if (edges.length === 0) {
     return {
       v: 2,
       type: 'stack',
-      title: '记忆详情',
       children: [
-        { type: 'emptyState', title: '这条记忆没了', description: '可能被删除了' },
-        { type: 'actions', items: [{ label: '返回列表', action: 'back', style: 'primary' }] },
+        { type: 'callout', text: '还没有关系边。让我用 memo_link 连几条，这里就会出图。', tone: 'info' },
+        { type: 'text', text: '关系类型只有 5 种：depends / conflicts / refines / synonym / same-topic。', tone: 'muted' },
       ],
     }
   }
-  const confirmText =
-    ui.confirm === 'forget'
-      ? '再点一次「确认作废」才会作废（可随时恢复）'
-      : ui.confirm === 'purge'
-        ? '再点一次「确认删除」会从文件里抹掉，不可恢复'
-        : ''
-  const buttons = note.deleted
-    ? [
-        { label: ui.confirm === 'purge' ? '确认删除' : '彻底删除', action: 'purge' },
-        { label: '恢复', action: 'restore', style: 'primary' },
-        { label: '返回列表', action: 'back' },
-      ]
-    : [
-        { label: ui.confirm === 'forget' ? '确认作废' : '作废', action: 'forget' },
-        { label: ui.confirm === 'purge' ? '确认删除' : '彻底删除', action: 'purge' },
-        { label: '返回列表', action: 'back', style: 'primary' },
-      ]
+  const byId = new Map(notes.map((n) => [n.id, n]))
+  const nodes = [...new Set(edges.flatMap((e) => [e.src, e.dst]))].filter((id) => byId.has(id)).slice(0, 14)
+  const idx = new Map(nodes.map((id, i) => [id, i]))
+  const R = 46
+  const cx = 160
+  const cy = 160
+  const pos = nodes.map((id, i) => {
+    const a = (Math.PI * 2 * i) / Math.max(1, nodes.length) - Math.PI / 2
+    return { id, x: cx + R * Math.cos(a) * 2.2, y: cy + R * Math.sin(a) * 2.2 }
+  })
+  const label = (id) => (byId.get(id)?.text || '').replace(/[<>&]/g, '').slice(0, 6)
+  const lines = edges
+    .filter((e) => idx.has(e.src) && idx.has(e.dst))
+    .map((e) => {
+      const a = pos[idx.get(e.src)]
+      const b = pos[idx.get(e.dst)]
+      return `<line x1="${a.x.toFixed(0)}" y1="${a.y.toFixed(0)}" x2="${b.x.toFixed(0)}" y2="${b.y.toFixed(0)}" stroke="#7aa2f7" stroke-width="1.2" opacity="0.75"/>`
+    })
+    .join('')
+  const dots = pos
+    .map(
+      (p) =>
+        `<circle cx="${p.x.toFixed(0)}" cy="${p.y.toFixed(0)}" r="16" fill="#2b3550" stroke="#7aa2f7"/><text x="${p.x.toFixed(0)}" y="${(p.y + 4).toFixed(0)}" font-size="9" fill="#dfe3ea" text-anchor="middle">${label(p.id)}</text>`,
+    )
+    .join('')
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320"><rect width="320" height="320" fill="#12151c"/>${lines}${dots}</svg>`
+  const b64 = Buffer.from(svg, 'utf8').toString('base64')
+  const src = `data:image/svg+xml;base64,${b64}`
+  const rows = edges
+    .filter((e) => byId.has(e.src) && byId.has(e.dst))
+    .slice(0, 12)
+    .map((e) => [String(byId.get(e.src).text).slice(0, 10), e.rel, String(byId.get(e.dst).text).slice(0, 10)])
+
   return {
     v: 2,
     type: 'stack',
-    title: '记忆详情',
     children: [
-      { type: 'text', text: note.text },
-      {
-        type: 'keyValue',
-        items: [
-          ['时间', day(note.ts)],
-          ['标签', (note.tags || []).join(' / ') || '无'],
-          ['别名', (note.aliases || []).join(' / ') || '无（换个说法可能搜不到）'],
-          ['状态', note.deleted ? '已作废（不会被注入）' : '正常'],
-        ],
-      },
-      confirmText
-        ? { type: 'callout', text: confirmText, tone: 'warn' }
-        : { type: 'callout', text: '点下面按钮才会改动这条记忆', tone: 'info' },
-      { type: 'actions', items: buttons },
+      { type: 'text', text: `${nodes.length} 个节点 · ${edges.length} 条边（静态图，交互看下表）`, tone: 'muted' },
+      b64.length < 80000 ? { type: 'image', src, aspect: 1 } : { type: 'callout', text: '图画不下了：边太多，先看下面的表。', tone: 'warn' },
+      rows.length ? { type: 'table', columns: ['起点', '关系', '终点'], rows } : { type: 'emptyState', title: '没有可显示的关系' },
     ],
   }
 }
 
-/** 设置视图（合并进同一个面板的第三种状态）。 */
-function settingsView() {
-  return ({
-        v: 2,
-        type: 'stack',
-        title: '记忆本设置',
-        children: [
-          { type: 'callout', text: '改完点「保存设置」，下一轮就按新值走，不用重启引擎。', tone: 'info' },
-          {
-            type: 'form',
-            submit: 'save',
-            submitLabel: '保存设置',
-            children: [
-              { type: 'toggle', label: '总开关', bind: 'data.enabled' },
-              { type: 'toggle', label: '自动注入（回答前自动翻记忆）', bind: 'data.autoInject' },
-              { type: 'stepper', label: '每轮最多注入几条', bind: 'data.recallLimit', min: 1, max: 10, step: 1 },
-              { type: 'stepper', label: '注入字数上限', bind: 'data.injectBudget', min: 120, max: 2000, step: 20 },
-              { type: 'stepper', label: '最短提问长度', bind: 'data.minQueryChars', min: 1, max: 50, step: 1 },
-              { type: 'stepper', label: '自动淡忘天数（0 = 不淡忘）', bind: 'data.expireDays', min: 0, max: 3650, step: 10 },
-            ],
-          },
-          { type: 'actions', items: [{ label: '返回列表', action: 'back-from-settings', style: 'primary' }] },
-          {
-            type: 'keyValue',
-            items: [
-              ['版本', `local-memo ${readVersion()} · 内核 ${readNotes().length} 条记忆`],
-              ['数据位置', '~/.dsh/memo/notes.jsonl'],
-              ['说明', '原文是纯文本，可手改；设置只有这一处，插件详情页里没有表单'],
-            ],
-          },
-        ],
+function readEdges() {
+  try {
+    const raw = fs.readFileSync(path.join(memoDir(), 'edges.jsonl'), 'utf8')
+    return raw
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => {
+        try {
+          return JSON.parse(l)
+        } catch {
+          return null
+        }
       })
-}
-
-/** 分类选择页：现有分类 + 「全部」+ 新建入口。 */
-function tagsView() {
-  const notes = readNotes().filter((n) => !n.deleted)
-  const counts = new Map()
-  for (const n of notes) for (const t of n.tags || []) counts.set(t, (counts.get(t) || 0) + 1)
-  const items = [{ title: '全部', subtitle: `${notes.length} 条`, action: { id: 'set-tag', args: { tag: '' } } }]
-  for (const [tag, n] of [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20)) {
-    items.push({ title: tag, subtitle: `${n} 条`, action: { id: 'set-tag', args: { tag } } })
-  }
-  return {
-    v: 2,
-    type: 'stack',
-    title: '按分类筛选',
-    children: [
-      { type: 'text', text: '分类就是记忆的标签，点一个只看这一类', tone: 'muted' },
-      { type: 'list', items },
-      { type: 'actions', items: [{ label: '返回列表', action: 'back', style: 'primary' }] },
-    ],
-  }
-}
-
-/** 首页：详情页里只占一行「记忆列表与筛选」，点进去才是列表。 */
-function homeView() {
-  const all = readNotes().filter((n) => !n.deleted)
-  const tags = new Set()
-  for (const n of all) for (const t of n.tags || []) tags.add(t)
-  return {
-    v: 2,
-    type: 'stack',
-    children: [
-      {
-        type: 'list',
-        items: [
-          {
-            title: '记忆列表与筛选',
-            subtitle: `${all.length} 条 · ${tags.size} 个分类`,
-            icon: 'note',
-            action: 'open-list',
-          },
-        ],
-      },
-    ],
+      .filter((e) => e && e.src && e.dst && e.rel)
+  } catch {
+    return []
   }
 }
