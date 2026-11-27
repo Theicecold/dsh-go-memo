@@ -49,7 +49,7 @@ export function readNotes(env) {
  *     免得「记住这个」被说两次就在库里堆两条一样的。
  *   · 单条正文上限 2000 字，超出截断（记忆本该是短句集合，不是文档仓库）。
  */
-export function addNote({ text, tags = [], session = '' }, env) {
+export function addNote({ text, tags = [], aliases = [], session = '' }, env) {
   const dir = memoRoot(env)
   ensure(dir)
   const body = String(text || '').trim().slice(0, MAX_NOTE_CHARS)
@@ -65,6 +65,11 @@ export function addNote({ text, tags = [], session = '' }, env) {
     ts: now,
     text: body,
     tags: (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8),
+    // aliases：同一件事的其它说法（「清理/精简/剔除」）。写记忆时顺手补，检索时一起匹配。
+    aliases: (Array.isArray(aliases) ? aliases : [])
+      .map((a) => String(a).trim().slice(0, 60))
+      .filter(Boolean)
+      .slice(0, 8),
     session: session || '',
     deleted: false,
   }
@@ -136,24 +141,68 @@ export function searchNotes(query, env, limit = 4, options = {}) {
   const expireDays = Number(options.expireDays) || 0
   const cutoff = expireDays > 0 ? Date.now() - expireDays * 86400000 : 0
   const notes = readNotes(env).filter((n) => !n.deleted && (!cutoff || Number(n.ts || 0) >= cutoff))
-  const docs = notes.map((n) => ({ n, t: tokens(`${n.text} ${(n.tags || []).join(' ')}`) }))
+  const docs = notes.map((n) => ({ n, t: tokens(noteIndexText(n)) }))
   const df = new Map()
   for (const d of docs) for (const t of d.t) df.set(t, (df.get(t) || 0) + 1)
   const N = Math.max(1, docs.length)
+  const stats = readHits(env)
+  const now = Date.now()
   const scored = []
   for (const d of docs) {
     let score = 0
-    let hits = 0
+    const shared = []
     for (const t of q) {
       if (!d.t.has(t)) continue
-      hits += 1
-      score += Math.log(1 + N / (df.get(t) || 1))
+      shared.push(t)
+      score += Math.log(1 + N / (df.get(t) || 1)) // 越稀有的词越值钱
     }
-    // 至少命中 2 个词才收（单字/单词误命中太多），除非查询本身就短
-    if (hits > 0 && (hits >= 2 || q.size <= 2)) scored.push({ note: d.n, score, hits })
+    if (shared.length === 0) continue
+    // 命中门槛：两个以上共同词直接收；只有一个时必须是有意义的词（≥2 字）且 idf 足够，
+    // 这样「清理扩展有什么规矩」这类换说法也能进来，同时不会让「插件」两个字命中一切。
+    const meaningful = shared.some((t) => t.length >= 2)
+    const strong = shared.length >= 2 || (meaningful && score >= 1.0)
+    if (!strong) continue
+
+    // 用过的记忆更容易再被想起（温和加权，不压制新记忆）
+    const used = stats[d.n.id]
+    const usage = 1 + 0.12 * Math.log1p(used?.c || 0)
+    const days = Math.max(0, (now - Number(d.n.ts || now)) / 86400000)
+    const freshness = 1 / (1 + days / 365)
+    scored.push({ note: d.n, score: score * usage * freshness, hits: shared.length, shared })
   }
   scored.sort((a, b) => b.score - a.score || b.note.ts - a.note.ts)
   return scored.slice(0, Math.max(1, limit))
+}
+
+/** 参与检索的文本：正文 + 标签 + 别名。 */
+export function noteIndexText(note) {
+  return `${note.text || ''} ${(note.tags || []).join(' ')} ${(note.aliases || []).join(' ')}`
+}
+
+/** 命中统计：哪条记忆被真的用到过。存在 hits.json，坏文件当空处理。 */
+export function readHits(env) {
+  try {
+    return JSON.parse(fs.readFileSync(memoFile('hits.json', env), 'utf8')) || {}
+  } catch {
+    return {}
+  }
+}
+
+/** 注入/检索成功后记一笔，用于下次排序。 */
+export function recordHits(ids, env) {
+  if (!Array.isArray(ids) || ids.length === 0) return
+  const stats = readHits(env)
+  const now = Date.now()
+  for (const id of ids) {
+    const cur = stats[id] || { c: 0, t: 0 }
+    stats[id] = { c: (cur.c || 0) + 1, t: now }
+  }
+  try {
+    fs.mkdirSync(memoRoot(env), { recursive: true })
+    fs.writeFileSync(memoFile('hits.json', env), JSON.stringify(stats, null, 2) + '\n')
+  } catch {
+    /* 统计失败不影响记忆本身 */
+  }
 }
 
 function day(ts) {

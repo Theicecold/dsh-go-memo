@@ -1,6 +1,6 @@
 // 四个工具：记、查、忘、看目录。
 // 每一个都返回 { summary }，summary 是一句人话，模型和界面都直接能读。
-import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile } from './store.js'
+import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile, recordHits } from './store.js'
 
 const textOut = (body) => [{ type: 'text', text: String(body ?? '') }]
 
@@ -39,12 +39,20 @@ export function registerTools(tools, deps) {
       properties: {
         text: { type: 'string', description: '要记住的一句话，写成以后能独立看懂的样子（不要写「上面说的那个」）' },
         tags: { type: 'array', items: { type: 'string' }, description: '可选标签，如 插件 / 酒馆 / 偏好' },
+        aliases: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：同一件事的其它说法（3–5 个），比如「清理/精简/剔除插件」。用户换个词问也能查到',
+        },
       },
       required: ['text'],
     },
     output: OUT,
     async execute(args) {
-      const note = addNote({ text: args?.text, tags: args?.tags || [], session: deps.session() }, env)
+      const note = addNote(
+        { text: args?.text, tags: args?.tags || [], aliases: args?.aliases || [], session: deps.session() },
+        env,
+      )
       if (!note) return { ok: false, summary: '这条内容是空的，没有写入。' }
       if (note.duplicate) return { id: note.id, ok: true, summary: `记忆本里已经有这条了（${note.id}），没有重复写入：${oneLine(note)}` }
       return { id: note.id, ok: true, summary: `已记住（${note.id}）：${oneLine(note)}\n目录已更新：${memoFile('INDEX.md', env)}` }
@@ -68,6 +76,7 @@ export function registerTools(tools, deps) {
       const limit = Math.min(20, Math.max(1, Number(args?.limit) || 5))
       const hits = searchNotes(args?.query, env, limit, { expireDays: deps.config?.().expireDays })
       if (hits.length === 0) return { hits: 0, summary: `记忆本里没有和「${args?.query}」相关的内容。` }
+      recordHits(hits.map((h) => h.note.id), env)
       const lines = hits.map((h, i) => `${i + 1}. ${h.note.id} ${oneLine(h.note)}`)
       return { hits: hits.length, summary: `命中 ${hits.length} 条：\n${lines.join('\n')}` }
     },

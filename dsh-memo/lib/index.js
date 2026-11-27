@@ -12,7 +12,7 @@
 //   webServer.register                设置页与接口
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex } from './store.js'
+import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex, recordHits } from './store.js'
 
 /**
  * 取 schemastery。
@@ -158,6 +158,7 @@ export function apply(ctx, liveConfig = {}) {
         return next()
       }
       assembly.contexts.push({ name: 'dsh-memo', text: body })
+      recordHits(hits.map((h) => h.note.id), env) // 用过就记一笔，下次排序靠它
       ctx.logger?.info?.(`dsh-memo: 注入 ${hits.length} 条`)
     } catch (error) {
       warn(`注入失败（已跳过）：${error?.message || error}`) // 记忆坏了也绝不阻断对话

@@ -65,6 +65,25 @@ ok('作废后不再参与检索，恢复后回来', () => {
   assert.ok(store.searchNotes('插件清理口径', env, 3).length >= 1)
 })
 
+ok('别名让换说法也能命中', () => {
+  store.addNote({ text: '插件清理口径：先核对加载状态', aliases: ['清理扩展', '精简插件'] }, env)
+  const viaAlias = store.searchNotes('清理扩展', env, 3)
+  assert.ok(viaAlias.length >= 1, '别名应能命中')
+  const direct = store.searchNotes('精简插件', env, 3)
+  assert.ok(direct.length >= 1, '第二个别名也应能命中')
+})
+
+ok('单个实词也能命中（放宽阈值）', () => {
+  assert.ok(store.searchNotes('加载', env, 3).length >= 1, '单个实词「加载」应能命中')
+})
+
+ok('使用次数会被记录', () => {
+  const hits = store.searchNotes('清理扩展', env, 3)
+  store.recordHits(hits.map((h) => h.note.id), env)
+  const stats = store.readHits(env)
+  assert.ok(Object.values(stats).some((v) => v.c >= 1))
+})
+
 ok('自动淡忘按天数排除', () => {
   const notes = store.readNotes(env)
   const old = notes[0]

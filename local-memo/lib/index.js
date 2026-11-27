@@ -30,7 +30,7 @@ const BOUNDS = {
 }
 
 /** 面板内部状态（进程内存，不落盘）。 */
-const ui = { mode: 'list', openId: '', confirm: '' }
+const ui = { mode: 'list', openId: '', confirm: '', query: '' }
 
 const memoDir = () =>
   path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/root', '.dsh'), 'memo')
@@ -133,6 +133,28 @@ function purgeNote(id) {
 }
 
 const findNote = (id) => readNotes().find((n) => n.id === id) || null
+
+/** 与内核 dsh-memo/lib/store.js 同一套口径：中文 2-gram + 英文词，正文/标签/别名都参与。 */
+function tokens(text) {
+  const s = String(text || '').toLowerCase()
+  const out = new Set()
+  for (const w of s.match(/[a-z0-9_]{2,}/g) || []) out.add(w)
+  const cjk = s.replace(/[^\u4e00-\u9fff]+/g, ' ')
+  for (const seg of cjk.split(/\s+/)) {
+    if (!seg) continue
+    if (seg.length === 1) out.add(seg)
+    for (let i = 0; i + 2 <= seg.length; i += 1) out.add(seg.slice(i, i + 2))
+  }
+  return out
+}
+
+function matches(note, query) {
+  const q = tokens(query)
+  if (q.size === 0) return true
+  const t = tokens(`${note.text || ''} ${(note.tags || []).join(' ')} ${(note.aliases || []).join(' ')}`)
+  const shared = [...q].filter((x) => t.has(x))
+  return shared.length >= 2 || shared.some((x) => x.length >= 2)
+}
 const day = (ts) => {
   const d = new Date(ts)
   const p = (x) => String(x).padStart(2, '0')
@@ -247,6 +269,15 @@ export function apply(ctx) {
           ui.confirm = ''
           return { toast: '已彻底删除', refresh: true }
         },
+        search: (scope, event) => {
+          const v = formValues(event)
+          ui.query = String(v?.query ?? v?.value ?? '').trim()
+          return { refresh: true }
+        },
+        'clear-search': () => {
+          ui.query = ''
+          return { refresh: true }
+        },
         add: (scope, event) => {
           const v = formValues(event)
           const text = String(v?.newText ?? v?.value ?? '').trim()
@@ -276,7 +307,8 @@ export function apply(ctx) {
 function listView() {
   const all = readNotes()
   const alive = all.filter((n) => !n.deleted)
-  const recent = all.slice(-30).reverse()
+  const filtered = ui.query ? all.filter((n) => matches(n, ui.query)) : all
+  const recent = filtered.slice(-30).reverse()
   const items = recent.map((n) => ({
     title: clip(n.text, 40),
     subtitle: `${day(n.ts)}${(n.tags || []).length ? ` · ${n.tags.join('/')}` : ''}${n.deleted ? ' · 已作废' : ''}`,
@@ -288,7 +320,13 @@ function listView() {
     type: 'stack',
     title: '记忆本',
     children: [
-      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条 · 点一条看详情，不会删`, tone: 'muted' },
+      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条${ui.query ? ` · 搜索「${ui.query}」命中 ${filtered.length} 条` : ''} · 点一条看详情，不会删`, tone: 'muted' },
+      {
+        type: 'form',
+        submit: 'search',
+        submitLabel: '搜',
+        children: [{ type: 'textField', label: '搜索记忆', bind: 'data.query', value: ui.query, placeholder: '关键词，比如 清理 / 中文 / 原生' }],
+      },
       items.length
         ? { type: 'list', items }
         : { type: 'emptyState', title: '还是空的', description: '说一句「记住…」，或长按我的回复选「记到记忆本」' },
@@ -344,6 +382,7 @@ function detailView() {
         items: [
           ['时间', day(note.ts)],
           ['标签', (note.tags || []).join(' / ') || '无'],
+          ['别名', (note.aliases || []).join(' / ') || '无（换个说法可能搜不到）'],
           ['状态', note.deleted ? '已作废（不会被注入）' : '正常'],
         ],
       },
