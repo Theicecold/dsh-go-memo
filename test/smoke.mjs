@@ -114,6 +114,7 @@ ok('配置默认值', () => {
     injectBudget: 520,
     minQueryChars: 6,
     expireDays: 0,
+    archiveEvery: 12,
   })
 })
 
