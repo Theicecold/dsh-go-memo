@@ -59,6 +59,7 @@ export const Config = z?.object({
   injectBudget: z.number().min(120).max(2000).step(20).default(520).description('注入文本的字符上限'),
   minQueryChars: z.number().min(1).max(50).step(1).default(6).description('最短提问长度：太短的话不去翻记忆'),
   expireDays: z.number().min(0).max(3650).step(10).default(0).description('自动淡忘天数：超过就不参与注入，0 = 不淡忘'),
+  archiveEvery: z.number().min(0).max(100).step(1).default(12).description('每多少轮用户消息提醒一次「该归档了吗」，0 = 关'),
 })
 
 export { DEFAULTS }
@@ -131,7 +132,7 @@ export function apply(ctx, liveConfig = {}) {
   // 本轮状态：用户说了什么、这一轮注入过没有。
   // 「一轮只注入一次」而不是每个 assemble step 都推 —— 宿主每步都会重新组装，
   // 每步都推会把同一段记忆在上下文里叠好几份，token 白翻倍。
-  let state = { sid: '', prompt: '', injected: true }
+  let state = { sid: '', prompt: '', injected: true, turns: 0, nudgedAt: 0 }
   const currentSession = () => state.sid
 
   if (getConfig().enabled !== false) {
@@ -149,7 +150,7 @@ export function apply(ctx, liveConfig = {}) {
       if (event.data?.source?.kind !== 'user') return // 只认真人输入，插件注入的不碰
       const text = extractText(event.data?.content)
       if (!text) return
-      state = { sid: sessionIdOf(session) || state.sid, prompt: text, injected: false }
+      state = { ...state, sid: sessionIdOf(session) || state.sid, prompt: text, injected: false, turns: state.turns + 1 }
     } catch (error) {
       warn(`读取用户消息失败（不影响本轮对话）：${error?.message || error}`)
     }
@@ -159,7 +160,26 @@ export function apply(ctx, liveConfig = {}) {
   ctx.on('system-prompt/assemble', async (assembly, host, next) => {
     try {
       const cfg = getConfig()
-      if (cfg.enabled === false || cfg.autoInject === false) return next()
+      if (cfg.enabled === false) return next()
+
+      // 归档提醒：每 N 轮用户消息提醒一次「该归档了吗」。
+      // 为什么需要它：写入只有我主动调 memo_remember 这一条路，
+      // 长对话里最容易被漏掉的恰恰是「环境事实」「口径」这类不显眼的内容。
+      const dueNudge =
+        cfg.archiveEvery > 0 &&
+        state.turns > 0 &&
+        state.turns % cfg.archiveEvery === 0 &&
+        state.nudgedAt !== state.turns
+      if (dueNudge && Array.isArray(assembly?.contexts)) {
+        assembly.contexts.push({
+          name: 'dsh-memo:nudge',
+          text: '（记忆本：本轮如果出现了新的事实、口径或踩坑，用 memo_remember 归档一条；没有就忽略这句。）',
+        })
+        state.nudgedAt = state.turns
+        ctx.logger?.info?.(`dsh-memo: 第 ${state.turns} 轮，发归档提醒`)
+      }
+
+      if (cfg.autoInject === false) return next()
       if (state.injected) return next()
       if (!state.sid) state.sid = sessionIdOf(host?.agent?.session) || state.sid
       const prompt = String(state.prompt || '')

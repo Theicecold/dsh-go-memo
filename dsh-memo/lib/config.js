@@ -13,6 +13,7 @@ export const DEFAULTS = {
   injectBudget: 520,    // 注入文本的字符上限
   minQueryChars: 6,     // 用户这句太短（「嗯」「好」）就不去检索
   expireDays: 0,        // >0 时，超过这么多天的记忆不再参与注入（0 = 永不过期）
+  archiveEvery: 12,     // 每 N 轮用户消息提醒一次「该归档了吗」（0 = 关）
 }
 
 const BOUNDS = {
@@ -20,6 +21,7 @@ const BOUNDS = {
   injectBudget: [120, 2000],
   minQueryChars: [1, 50],
   expireDays: [0, 3650],
+  archiveEvery: [0, 100],
 }
 
 function clampNumber(key, value, fallback) {
@@ -52,6 +54,7 @@ export function loadConfig(yamlConfig, env) {
     injectBudget: clampNumber('injectBudget', merged.injectBudget, DEFAULTS.injectBudget),
     minQueryChars: clampNumber('minQueryChars', merged.minQueryChars, DEFAULTS.minQueryChars),
     expireDays: clampNumber('expireDays', merged.expireDays, DEFAULTS.expireDays),
+    archiveEvery: clampNumber('archiveEvery', merged.archiveEvery, DEFAULTS.archiveEvery),
   }
 }
 
