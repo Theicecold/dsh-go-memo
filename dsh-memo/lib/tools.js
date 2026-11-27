@@ -1,6 +1,7 @@
 // 四个工具：记、查、忘、看目录。
 // 每一个都返回 { summary }，summary 是一句人话，模型和界面都直接能读。
-import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile, recordHits } from './store.js'
+import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile, recordHits, renderHits } from './store.js'
+import { catalog, topicPack, neighbors, link, RELS, searchFts } from './db.js'
 
 const textOut = (body) => [{ type: 'text', text: String(body ?? '') }]
 
@@ -99,6 +100,109 @@ export function registerTools(tools, deps) {
       const hit = setDeleted(args?.id, !args?.restore, env)
       if (!hit) return { ok: false, summary: `没有 id 为 ${args?.id} 的记忆。` }
       return { ok: true, summary: `${args?.restore ? '已恢复' : '已作废'}：${hit.text.slice(0, 80)}` }
+    },
+  })
+
+  reg({
+    name: 'memo_topic',
+    description:
+      '按主题看记忆（渐进式披露第二层）。不给 topic 就返回主题目录（每个主题几条、最后更新时间）；给了 topic 就返回该主题按分组整理的摘要，每条带 id。比 memo_search 更适合「这个领域都记了什么」。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        topic: { type: 'string', description: '主题 id，如 tavern / plugin / model / env / pref；省略则只列目录' },
+        budget: { type: 'number', description: '摘要字数上限，默认 700' },
+      },
+    },
+    output: OUT,
+    async execute(args) {
+      if (!args?.topic) {
+        const rows = catalog(env)
+        if (rows.length === 0) return { summary: '还没有任何主题分组的记忆。' }
+        return {
+          summary: `主题目录（共 ${rows.reduce((a, b) => a + b.count, 0)} 条）：\n${rows
+            .map((r) => `- ${r.id} ${r.title}：${r.count} 条，最近 ${r.last}`)
+            .join('\n')}\n展开某一类：memo_topic(topic='酒馆对应的 id')`,
+        }
+      }
+      const id = String(args.topic).trim()
+      const pack = topicPack(id, env, Math.min(2000, Number(args.budget) || 700))
+      if (!pack) return { summary: `没有 id 为「${id}」的主题，或该主题下没有记忆。先调 memo_topic 看目录。` }
+      return { summary: `${id} 共 ${pack.total} 条：\n${pack.text}` }
+    },
+  })
+
+  reg({
+    name: 'memo_get',
+    description: '按 id 取一条记忆的原文（第三层），附带标签、别名和它的关系邻居。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { id: { type: 'string', description: '记忆 id' } },
+      required: ['id'],
+    },
+    output: OUT,
+    async execute(args) {
+      const note = readNotes(env).find((n) => n.id === args?.id)
+      if (!note) return { summary: `没有 id 为 ${args?.id} 的记忆。` }
+      const rel = neighbors(note.id, env)
+      const relText = rel.length
+        ? `\n关系：${rel.map((e) => `${e.src === note.id ? `→${e.rel}→ ${e.dst}` : `←${e.rel}← ${e.src}`}`).join('；')}`
+        : ''
+      return {
+        summary: `${note.text}\n\n标签：${(note.tags || []).join('/') || '无'} · 别名：${(note.aliases || []).join('/') || '无'} · 状态：${note.deleted ? '已作废' : '正常'}${relText}`,
+      }
+    },
+  })
+
+  reg({
+    name: 'memo_neighbors',
+    description: '看某条记忆的关系邻居（1 跳）。用来回答「这条跟哪些有关」「改了它会影响什么」。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { id: { type: 'string', description: '记忆 id' } },
+      required: ['id'],
+    },
+    output: OUT,
+    async execute(args) {
+      const rel = neighbors(String(args?.id || ''), env)
+      if (rel.length === 0) return { summary: '这条记忆还没有任何关系边。' }
+      const notes = readNotes(env)
+      const line = (e) => {
+        const other = e.src === args.id ? e.dst : e.src
+        const n = notes.find((x) => x.id === other)
+        return `- ${e.rel} ${other.slice(0, 12)} ${n ? `「${String(n.text).slice(0, 30)}」` : ''}`
+      }
+      return { summary: `共 ${rel.length} 条关系：\n${rel.map(line).join('\n')}` }
+    },
+  })
+
+  reg({
+    name: 'memo_link',
+    description:
+      '给两条记忆建一条关系边（只有确认过才建）。rel 只能是 depends / conflicts / refines / synonym / same-topic。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        src: { type: 'string', description: '起点记忆 id' },
+        dst: { type: 'string', description: '终点记忆 id' },
+        rel: { type: 'string', enum: RELS, description: '关系类型' },
+        note: { type: 'string', description: '可选：为什么这么连' },
+      },
+      required: ['src', 'dst', 'rel'],
+    },
+    output: OUT,
+    async execute(args) {
+      const notes = readNotes(env)
+      const has = (id) => notes.some((n) => n.id === id)
+      if (!has(args?.src) || !has(args?.dst)) return { ok: false, summary: 'src 或 dst 不存在，先确认 id。' }
+      const hit = link(args.src, args.dst, args.rel, args.note, env)
+      if (!hit) return { ok: false, summary: `rel 必须是 ${RELS.join(' / ')} 之一。` }
+      rebuildIndex(env)
+      return { ok: true, summary: `已连接：${hit.src.slice(0, 12)} --${hit.rel}--> ${hit.dst.slice(0, 12)}` }
     },
   })
 

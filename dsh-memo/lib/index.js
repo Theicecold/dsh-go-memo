@@ -42,6 +42,7 @@ async function loadSchema() {
 const z = await loadSchema()
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
+import { catalog } from './db.js'
 
 export const name = 'dsh-memo'
 export const inject = ['tools']
@@ -90,6 +91,25 @@ function sessionIdOf(session) {
   ]
   for (const c of candidates) if (typeof c === 'string' && c) return c
   return ''
+}
+
+/** 命中多条时的一屏摘要：主题分布 + 前两条一行 + 展开提示（硬上限 ~260 字）。 */
+function digestOf(hits, env) {
+  let cats = ''
+  try {
+    cats = catalog(env)
+      .slice(0, 4)
+      .map((c) => `${c.title} ${c.count}`)
+      .join(' · ')
+  } catch {
+    /* 索引坏了就不带主题 */
+  }
+  const top = hits
+    .slice(0, 2)
+    .map((h) => `- ${String(h.note.text || '').replace(/\s+/g, ' ').slice(0, 56)}`)
+    .join('\n')
+  const head = cats ? `【记忆本 · 命中 ${hits.length} 条｜主题：${cats}】` : `【记忆本 · 命中 ${hits.length} 条】`
+  return `${head}\n${top}\n（要看全：memo_topic；要原文：memo_get）`
 }
 
 export function apply(ctx, liveConfig = {}) {
@@ -150,7 +170,9 @@ export function apply(ctx, liveConfig = {}) {
       const hits = searchNotes(prompt, env, cfg.recallLimit, { expireDays: cfg.expireDays })
       state.injected = true
       if (hits.length === 0) return next()
-      const body = renderHits(hits, cfg.injectBudget)
+      // 渐进式披露：命中的少就直接给原文；命中的多就先给「主题目录 + 前两条」，
+      // 让我按需展开（memo_topic / memo_get），避免每轮塞满同主题的重复条目。
+      const body = hits.length >= 3 ? digestOf(hits, env) : renderHits(hits, cfg.injectBudget)
       if (!body) return next()
       // 宿主版本不同，assembly 的形状也可能不同：拿不到 contexts 就安静放弃，别把整轮对话搞挂
       if (!Array.isArray(assembly?.contexts)) {
