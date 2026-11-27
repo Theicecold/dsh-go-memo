@@ -1,18 +1,12 @@
-// 记忆本（dsh-memo）
+// 记忆本（dsh-memo）—— 一个包，四件事：
+//   ① 工具：memo_remember / search / forget / list / topic / get / neighbors / link
+//   ② 注入：每轮回答前按词面捞记忆，命中才塞，一轮一次，有字数上限（≥3 条时给摘要）
+//   ③ 索引：notes.jsonl 是唯一真源，node:sqlite 建的主题/图谱缓存随时可删可重建
+//   ④ 界面：App 内的「记忆本」面板（列表 / 详情 / 设置三态），设置只在这一处
 //
-// 一台手机上的长期记忆，刻意做小：纯文本、零依赖、不调模型、不需要密钥。
-//   ① 记什么，由模型显式调用 memo_remember（用户说「记住」时）
-//   ② 每轮回答前，按「这句话里的词」去本子里捞，命中才注入，一轮一次，有硬上限
-//   ③ 设置界面由本插件自己发一个网页（/dsh-memo），改完立刻生效，不用重启
-//
-// 用到的官方扩展点都是公开的：
-//   ctx.on('session/event')           记下本轮用户说了什么
-//   ctx.on('system-prompt/assemble')  组装提示词时注入命中的记忆
-//   ctx.tools.register                四个工具
-//   webServer.register                设置页与接口
+// 扩展点：ctx.on('session/event')、ctx.on('system-prompt/assemble')、
+//         ctx.tools.register、ctx.inject(['dshGo'])（面板）。
 import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex, recordHits } from './store.js'
-
-
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
 import { catalog } from './db.js'
