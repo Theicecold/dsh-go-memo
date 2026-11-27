@@ -35,8 +35,10 @@
           },
           "icon": "note",
           "placement": [
+            "plugin",
             "features"
-          ]
+          ],
+          "presentation": "sheet"
         }
       ],
       "message.actions": [
