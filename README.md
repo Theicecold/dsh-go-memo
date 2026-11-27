@@ -36,7 +36,29 @@ dsh plugin --profile web add "$(pwd)/local-memo"
 
 ## 工具
 
-`memo_remember` `memo_search` `memo_forget` `memo_list`
+| 层 | 工具 | 用途 |
+|---|---|---|
+| L0 | `memo_topic`（无参） | 主题目录：每类几条、最近更新 |
+| L1 | `memo_topic(topic)` | 该主题按分组整理，每条一行 + id |
+| L2 | `memo_get(id)` | 原文 + 标签/别名 + 关系邻居 |
+| — | `memo_search` / `memo_remember` / `memo_forget` / `memo_list` | 词面检索 / 写入 / 作废 / 目录 |
+| 图 | `memo_link` / `memo_neighbors` | 建边（5 种关系）/ 查 1 跳邻居 |
+
+## 三层渐进披露
+
+```
+L0 主题目录（每轮注入 ~260 字上限）
+ └─ L1 某个主题的分组摘要（按需，~700 字）
+      └─ L2 单条原文（按需）
+```
+
+命中 ≤2 条直接给原文；命中 ≥3 条只给「主题分布 + 前两条 + 展开提示」，避免同主题重复条目灌满上下文。
+
+## 索引与图
+
+- 索引：`$DSH_HOME/memo/index.sqlite`（`node:sqlite` 内置，**可随时删**，重建 119ms/32 条）
+- 主题定义：`$DSH_HOME/memo/topics.json`（可手改）
+- 关系边：`$DSH_HOME/memo/edges.jsonl`（只存确认过的边）
 
 ## 版本
 

@@ -2,7 +2,19 @@
 
 ## v0.4.0 — 2026-11-27
 
-- 主题层 + 知识图谱 + SQLite 索引：渐进式披露
+- **主题层（L0/L1）**：`topics.json` 定义主题与分组，标签自动归档；`memo_topic` 无参给目录、
+  带参给分组摘要（每条一行 + id）。实测 32 条 → 酒馆 17 / 模型 5 / 环境 5 / 偏好 3 / 插件 2。
+- **SQLite 索引**：`node:sqlite`（Node 24 内置，零依赖）建索引，32 条重建 **119 ms**；
+  中文用 2-gram 预分词 + FTS5 `OR` 语义（默认 AND 会漏「插件清理」这种换序）。
+- **知识图谱（1 跳）**：`edges.jsonl` 存边，`memo_link` 建边（只允许 depends/conflicts/refines/synonym/same-topic），
+  `memo_neighbors` 查双向邻居；不自动推理，避免长出垃圾边。
+- **渐进式披露**：命中 ≥3 条时不再整段塞原文，改注入「主题分布 + 前两条」约 260 字，
+  需要时再 `memo_topic` / `memo_get` 展开。
+- **新工具**：`memo_topic` `memo_get` `memo_neighbors` `memo_link`。
+- **测试**：新增 `test/graph.mjs` 7 项（主题归属/分组/词组换序/边合法性/双向邻居/软删除），
+  `npm test` 同时跑 smoke(16) + graph(7)。
+- **发版自动化**：`scripts/release.mjs` + `npm run release -- patch "说明"`，一次改三个包版本、
+  插入 CHANGELOG、提交并打 tag；`docs/PUBLISHING.md` 记录推 GitHub 的步骤。
 
 ## v0.3.3 — 2026-11-27（全量判读历史语料）
 
