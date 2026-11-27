@@ -1,0 +1,332 @@
+// 记忆本的原生界面（dsh-go App 内面板，不是网页）。
+//
+// 与 Cordis 侧的 dsh-memo 共用同一本账：
+//   $DSH_HOME/memo/notes.jsonl   一行一条
+//   $DSH_HOME/memo/config.json   设置面板写的那份（Cordis 侧每轮现读）
+//
+// 两条硬规矩：
+//   1. **点一下永远不会造成破坏。** 列表点按只切到详情；作废/删除都要再点一次确认。
+//   2. **不跨面板跳转。** 列表和详情是同一个面板的两种状态（mode），
+//      v0.1.0 用 `open: 'panel:detail'` 在真机上没跳过去，所以改成内部切状态。
+import fs from 'node:fs'
+import path from 'node:path'
+
+export const name = 'local-memo'
+
+const DEFAULT_CONFIG = {
+  enabled: true,
+  autoInject: true,
+  recallLimit: 4,
+  injectBudget: 520,
+  minQueryChars: 6,
+  expireDays: 0,
+}
+
+const BOUNDS = {
+  recallLimit: [1, 10],
+  injectBudget: [120, 2000],
+  minQueryChars: [1, 50],
+  expireDays: [0, 3650],
+}
+
+/** 面板内部状态（进程内存，不落盘）。 */
+const ui = { mode: 'list', openId: '', confirm: '' }
+
+const memoDir = () =>
+  path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/root', '.dsh'), 'memo')
+const noteFile = () => path.join(memoDir(), 'notes.jsonl')
+
+function readNotes() {
+  let raw = ''
+  try {
+    raw = fs.readFileSync(noteFile(), 'utf8')
+  } catch {
+    return []
+  }
+  const out = []
+  for (const line of raw.split('\n')) {
+    const s = line.trim()
+    if (!s) continue
+    try {
+      const n = JSON.parse(s)
+      if (n && typeof n.text === 'string') out.push(n)
+    } catch {
+      /* 坏行跳过 */
+    }
+  }
+  return out
+}
+
+function writeNotes(list) {
+  fs.mkdirSync(memoDir(), { recursive: true })
+  const tmp = `${noteFile()}.tmp`
+  fs.writeFileSync(tmp, list.map((n) => JSON.stringify(n)).join('\n') + '\n')
+  fs.renameSync(tmp, noteFile())
+}
+
+function readConfig() {
+  let file = {}
+  try {
+    file = JSON.parse(fs.readFileSync(path.join(memoDir(), 'config.json'), 'utf8'))
+  } catch {
+    file = {}
+  }
+  const merged = { ...DEFAULT_CONFIG, ...file }
+  const out = { enabled: merged.enabled !== false, autoInject: merged.autoInject !== false }
+  for (const [key, [lo, hi]] of Object.entries(BOUNDS)) {
+    const n = Number(merged[key])
+    out[key] = Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : DEFAULT_CONFIG[key]
+  }
+  return out
+}
+
+function writeConfig(next) {
+  const merged = { ...readConfig() }
+  if ('enabled' in next) merged.enabled = next.enabled !== false
+  if ('autoInject' in next) merged.autoInject = next.autoInject !== false
+  for (const [key, [lo, hi]] of Object.entries(BOUNDS)) {
+    if (!(key in next)) continue
+    const n = Number(next[key])
+    if (Number.isFinite(n)) merged[key] = Math.min(hi, Math.max(lo, Math.floor(n)))
+  }
+  fs.mkdirSync(memoDir(), { recursive: true })
+  fs.writeFileSync(path.join(memoDir(), 'config.json'), JSON.stringify(merged, null, 2) + '\n')
+  return merged
+}
+
+function addNote(text, tags) {
+  const note = {
+    id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    ts: Date.now(),
+    text: String(text || '').trim(),
+    tags: (tags || []).filter(Boolean).slice(0, 8),
+    session: '',
+    deleted: false,
+  }
+  if (!note.text) return null
+  const list = readNotes()
+  list.push(note)
+  writeNotes(list)
+  return note
+}
+
+/** 作废/恢复：只改标记，原文永远在。 */
+function setDeleted(id, deleted) {
+  const list = readNotes()
+  let hit = null
+  for (const n of list) if (n.id === id) { n.deleted = !!deleted; hit = n }
+  if (!hit) return null
+  writeNotes(list)
+  return hit
+}
+
+/** 彻底删除：从文件里真的抹掉（有二次确认才允许到这里）。 */
+function purge(id) {
+  const list = readNotes()
+  const next = list.filter((n) => n.id !== id)
+  if (next.length === list.length) return null
+  writeNotes(next)
+  return true
+}
+
+const findNote = (id) => readNotes().find((n) => n.id === id) || null
+const day = (ts) => {
+  const d = new Date(ts)
+  const p = (x) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+const clip = (s, n) => {
+  const t = String(s || '').replace(/\s+/g, ' ').trim()
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t
+}
+const argId = (event) => event?.value?.id || event?.args?.id || ''
+function formValues(event) {
+  const v = event?.value
+  if (v && typeof v === 'object') {
+    if ('value' in v && Object.keys(v).length === 1) return v.value
+    return v
+  }
+  return {}
+}
+
+export function apply(ctx) {
+  ctx.inject(['dshGo'], (ctx) => {
+    // ── 设置面板 ──────────────────────────────────────────────
+    ctx.dshGo.panel('settings', {
+      view: () => ({
+        v: 2,
+        type: 'stack',
+        title: '记忆本设置',
+        children: [
+          { type: 'callout', text: '改完点「保存设置」，下一轮就按新值走，不用重启引擎。', tone: 'info' },
+          {
+            type: 'form',
+            submit: 'save',
+            submitLabel: '保存设置',
+            children: [
+              { type: 'toggle', label: '总开关', bind: 'data.enabled' },
+              { type: 'toggle', label: '自动注入（回答前自动翻记忆）', bind: 'data.autoInject' },
+              { type: 'stepper', label: '每轮最多注入几条', bind: 'data.recallLimit', min: 1, max: 10, step: 1 },
+              { type: 'stepper', label: '注入字数上限', bind: 'data.injectBudget', min: 120, max: 2000, step: 20 },
+              { type: 'stepper', label: '最短提问长度', bind: 'data.minQueryChars', min: 1, max: 50, step: 1 },
+              { type: 'stepper', label: '自动淡忘天数（0 = 不淡忘）', bind: 'data.expireDays', min: 0, max: 3650, step: 10 },
+            ],
+          },
+          { type: 'keyValue', items: [['数据位置', '~/.dsh/memo/notes.jsonl'], ['说明', '原文是纯文本，可手改']] },
+        ],
+      }),
+      data: (scope, emit) => {
+        emit(readConfig())
+        return () => {}
+      },
+      actions: {
+        save: (scope, event) => {
+          const next = writeConfig(formValues(event))
+          return { toast: `已保存 · 每轮 ${next.recallLimit} 条`, refresh: true }
+        },
+      },
+    })
+
+    // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
+    ctx.dshGo.panel('memo', {
+      view: () => (ui.mode === 'detail' ? detailView() : listView()),
+      actions: {
+        // 列表：点一条 → 切到详情（不写盘）
+        'open-note': (scope, event) => {
+          const id = argId(event)
+          if (!id || !findNote(id)) return { toast: '这条记忆找不到了' }
+          ui.mode = 'detail'
+          ui.openId = id
+          ui.confirm = ''
+          return { refresh: true }
+        },
+        back: () => {
+          ui.mode = 'list'
+          ui.confirm = ''
+          return { refresh: true }
+        },
+        // 作废：第一次只进确认态
+        forget: () => {
+          const note = findNote(ui.openId)
+          if (!note) return { toast: '这条记忆找不到了' }
+          if (ui.confirm !== 'forget') {
+            ui.confirm = 'forget'
+            return { toast: '再点一次「确认作废」', refresh: true }
+          }
+          ui.confirm = ''
+          setDeleted(note.id, true)
+          return { toast: '已作废（可恢复，不再被注入）', refresh: true }
+        },
+        restore: () => {
+          const note = findNote(ui.openId)
+          if (!note) return { toast: '这条记忆找不到了' }
+          setDeleted(note.id, false)
+          ui.confirm = ''
+          return { toast: '已恢复', refresh: true }
+        },
+        // 彻底删除：同样两步
+        purge: () => {
+          const note = findNote(ui.openId)
+          if (!note) return { toast: '这条记忆找不到了' }
+          if (ui.confirm !== 'purge') {
+            ui.confirm = 'purge'
+            return { toast: '再点一次「确认删除」（不可恢复）', refresh: true }
+          }
+          purge(note.id)
+          ui.mode = 'list'
+          ui.confirm = ''
+          return { toast: '已彻底删除', refresh: true }
+        },
+        export: () => {
+          const raw = readNotes().filter((n) => !n.deleted).map((n) => JSON.stringify(n)).join('\n')
+          if (!raw) return { toast: '记忆本是空的' }
+          return { copy: raw.length > 8000 ? `${raw.slice(0, 7990)}\n…` : raw, toast: `已复制 ${raw.split('\n').length} 条` }
+        },
+      },
+    })
+
+    // ── 长按我的回复 → 记到记忆本（不是胶囊） ──────────────────
+    ctx.dshGo.on('save-message', (scope) => {
+      const text = String(scope?.message || '').trim()
+      if (!text) return { toast: '这条消息没有可保存的文字' }
+      if (!addNote(clip(text, 400), ['回复'])) return { toast: '保存失败：内容为空' }
+      return { toast: `已记入记忆本（共 ${readNotes().filter((n) => !n.deleted).length} 条）` }
+    })
+  })
+}
+
+function listView() {
+  const all = readNotes()
+  const alive = all.filter((n) => !n.deleted)
+  const recent = all.slice(-30).reverse()
+  const items = recent.map((n) => ({
+    title: clip(n.text, 40),
+    subtitle: `${day(n.ts)}${(n.tags || []).length ? ` · ${n.tags.join('/')}` : ''}${n.deleted ? ' · 已作废' : ''}`,
+    icon: n.deleted ? 'archive' : 'note',
+    action: { id: 'open-note', args: { id: n.id } },
+  }))
+  return {
+    v: 2,
+    type: 'stack',
+    title: '记忆本',
+    children: [
+      { type: 'text', text: `可用 ${alive.length} 条 / 共 ${all.length} 条 · 点一条看详情，不会删`, tone: 'muted' },
+      items.length
+        ? { type: 'list', items }
+        : { type: 'emptyState', title: '还是空的', description: '说一句「记住…」，或长按我的回复选「记到记忆本」' },
+      { type: 'actions', items: [{ label: '导出（复制）', action: 'export' }] },
+    ],
+  }
+}
+
+function detailView() {
+  const note = findNote(ui.openId)
+  if (!note) {
+    return {
+      v: 2,
+      type: 'stack',
+      title: '记忆详情',
+      children: [
+        { type: 'emptyState', title: '这条记忆没了', description: '可能被删除了' },
+        { type: 'actions', items: [{ label: '返回列表', action: 'back', style: 'primary' }] },
+      ],
+    }
+  }
+  const confirmText =
+    ui.confirm === 'forget'
+      ? '再点一次「确认作废」才会作废（可随时恢复）'
+      : ui.confirm === 'purge'
+        ? '再点一次「确认删除」会从文件里抹掉，不可恢复'
+        : ''
+  const buttons = note.deleted
+    ? [
+        { label: ui.confirm === 'purge' ? '确认删除' : '彻底删除', action: 'purge' },
+        { label: '恢复', action: 'restore', style: 'primary' },
+        { label: '返回列表', action: 'back' },
+      ]
+    : [
+        { label: ui.confirm === 'forget' ? '确认作废' : '作废', action: 'forget' },
+        { label: ui.confirm === 'purge' ? '确认删除' : '彻底删除', action: 'purge' },
+        { label: '返回列表', action: 'back', style: 'primary' },
+      ]
+  return {
+    v: 2,
+    type: 'stack',
+    title: '记忆详情',
+    children: [
+      { type: 'text', text: note.text },
+      {
+        type: 'keyValue',
+        items: [
+          ['时间', day(note.ts)],
+          ['标签', (note.tags || []).join(' / ') || '无'],
+          ['状态', note.deleted ? '已作废（不会被注入）' : '正常'],
+        ],
+      },
+      confirmText
+        ? { type: 'callout', text: confirmText, tone: 'warn' }
+        : { type: 'callout', text: '点下面按钮才会改动这条记忆', tone: 'info' },
+      { type: 'actions', items: buttons },
+    ],
+  }
+}
