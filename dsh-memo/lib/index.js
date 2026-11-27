@@ -43,6 +43,7 @@ const z = await loadSchema()
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
 import { catalog } from './db.js'
+import { installPanel } from './panel.js'
 
 export const name = 'dsh-memo'
 export const inject = ['tools']
@@ -208,8 +209,12 @@ export function apply(ctx, liveConfig = {}) {
     return next()
   })
 
-  // ③ 设置界面在原生插件 local-memo（App 内的「记忆本设置」面板）里，
-  //    它和这里共用 ~/.dsh/memo/config.json；Cordis 侧只管工具和自动注入。
+  // ③ 原生界面（设置面板 + 记忆列表/详情）也在这个包里，由 panel.js 提供。
+  try {
+    installPanel(ctx)
+  } catch (error) {
+    warn(`原生面板安装失败（不影响工具与注入）：${error?.message || error}`)
+  }
 
   try {
     const total = rebuildIndex(env)

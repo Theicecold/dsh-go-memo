@@ -1,4 +1,6 @@
-// 记忆本的原生界面（dsh-go App 内面板，不是网页）。
+// 记忆本的原生界面（dsh-go App 内面板）。
+// v0.10.0 起并进主包：由 lib/index.js 的 apply() 调用 installPanel(ctx)，
+// 包名与插件条目只剩一个 dsh-memo。
 //
 // 与 Cordis 侧的 dsh-memo 共用同一本账：
 //   $DSH_HOME/memo/notes.jsonl   一行一条
@@ -10,8 +12,6 @@
 //      v0.1.0 用 `open: 'panel:detail'` 在真机上没跳过去，所以改成内部切状态。
 import fs from 'node:fs'
 import path from 'node:path'
-
-export const name = 'local-memo'
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -183,7 +183,7 @@ function formValues(event) {
   return {}
 }
 
-export function apply(ctx) {
+export function installPanel(ctx) {
   ctx.inject(['dshGo'], (ctx) => {
     // ── 设置面板 ──────────────────────────────────────────────
     ctx.dshGo.panel('settings', {

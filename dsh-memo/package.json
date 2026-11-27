@@ -3,7 +3,7 @@
   "version": "0.10.0",
   "private": true,
   "type": "module",
-  "description": "记忆本内核：四个工具 + 自动注入（界面在 App 原生面板「记忆本」里，本包不要单独打开）",
+  "description": "记忆本：长期记忆（工具 + 每轮注入 + 主题/图谱索引 + App 原生面板，一个包全包）",
   "main": "lib/index.js",
   "files": [
     "lib",
@@ -13,6 +13,55 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "记忆本",
+      "en": "Memory"
+    },
+    "icon": "note",
+    "wants": [
+      "message"
+    ],
+    "contributes": {
+      "panels": [
+        {
+          "id": "settings",
+          "title": {
+            "zh": "记忆本设置",
+            "en": "Memory settings"
+          },
+          "icon": "settings",
+          "placement": [
+            "plugin",
+            "features"
+          ]
+        },
+        {
+          "id": "memo",
+          "title": {
+            "zh": "记忆本",
+            "en": "Memory"
+          },
+          "icon": "note",
+          "placement": [
+            "plugin",
+            "features"
+          ]
+        }
+      ],
+      "message.actions": [
+        {
+          "id": "save-message",
+          "label": {
+            "zh": "记到记忆本",
+            "en": "Save to memory"
+          },
+          "icon": "save"
+        }
+      ]
     }
   }
 }
