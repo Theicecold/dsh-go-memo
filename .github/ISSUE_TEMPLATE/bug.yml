@@ -1,0 +1,37 @@
+name: 出问题了
+description: 记忆本表现不对：注入错、记不住、面板报错
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 一句话说清现象，比如「问插件清理，注入的是成品包路径那条」
+    validations:
+      required: true
+  - type: textarea
+    id: expect
+    attributes:
+      label: 你期望什么
+  - type: dropdown
+    id: where
+    attributes:
+      label: 出在哪一层
+      options:
+        - 自动注入（回答前塞进来的记忆）
+        - 工具（memo_search / memo_topic / memo_get）
+        - 原生面板（记忆本 / 设置）
+        - 索引或图谱（index.sqlite / edges.jsonl）
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: v0.4.1（插件页能看到）
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图
+      description: 引擎日志里的 `dsh-memo:` 行，或面板截图

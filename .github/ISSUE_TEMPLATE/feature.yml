@@ -1,0 +1,26 @@
+name: 想加个功能
+description: 新的记忆能力、查询方式或界面改进
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: 你想要什么
+      description: 说场景，不用说要怎么实现
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: 现在怎么凑合
+      description: 目前你会怎么绕过这个缺口
+  - type: dropdown
+    id: layer
+    attributes:
+      label: 大致落在哪
+      options:
+        - 记忆写入（记什么、怎么判重）
+        - 检索与排序（怎么找出来）
+        - 主题层与图谱（怎么组织）
+        - 界面（面板 / 设置）
+        - 工程（测试 / 发版 / CI）
