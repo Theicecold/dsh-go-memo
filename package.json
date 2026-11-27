@@ -1,7 +1,7 @@
 {
   "name": "dsh-memo-workspace",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "记忆本：dsh-memo（内核）+ local-memo（原生界面）",
   "scripts": {
     "test": "node test/smoke.mjs",
