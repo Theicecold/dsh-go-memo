@@ -2,3 +2,8 @@ node_modules/
 *.log
 .DS_Store
 data/
+
+# 本地不再保留版本备份
+*.bak
+*.bak-*
+*.orig
