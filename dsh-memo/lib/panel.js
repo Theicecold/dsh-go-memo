@@ -185,53 +185,24 @@ function formValues(event) {
 
 export function installPanel(ctx) {
   ctx.inject(['dshGo'], (ctx) => {
-    // ── 设置面板 ──────────────────────────────────────────────
-    ctx.dshGo.panel('settings', {
-      view: () => ({
-        v: 2,
-        type: 'stack',
-        title: '记忆本设置',
-        children: [
-          { type: 'callout', text: '改完点「保存设置」，下一轮就按新值走，不用重启引擎。', tone: 'info' },
-          {
-            type: 'form',
-            submit: 'save',
-            submitLabel: '保存设置',
-            children: [
-              { type: 'toggle', label: '总开关', bind: 'data.enabled' },
-              { type: 'toggle', label: '自动注入（回答前自动翻记忆）', bind: 'data.autoInject' },
-              { type: 'stepper', label: '每轮最多注入几条', bind: 'data.recallLimit', min: 1, max: 10, step: 1 },
-              { type: 'stepper', label: '注入字数上限', bind: 'data.injectBudget', min: 120, max: 2000, step: 20 },
-              { type: 'stepper', label: '最短提问长度', bind: 'data.minQueryChars', min: 1, max: 50, step: 1 },
-              { type: 'stepper', label: '自动淡忘天数（0 = 不淡忘）', bind: 'data.expireDays', min: 0, max: 3650, step: 10 },
-            ],
-          },
-          {
-            type: 'keyValue',
-            items: [
-              ['版本', `local-memo ${readVersion()} · 内核 ${readNotes().length} 条记忆`],
-              ['数据位置', '~/.dsh/memo/notes.jsonl'],
-              ['说明', '原文是纯文本，可手改；插件详情页里也有同样的设置，以本面板为准'],
-            ],
-          },
-        ],
-      }),
+    // ── 只有一个面板：列表 / 详情 / 设置 三种状态 ──────────────
+    // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
+    ctx.dshGo.panel('memo', {
+      view: () => (ui.mode === 'detail' ? detailView() : ui.mode === 'settings' ? settingsView() : listView()),
       data: (scope, emit) => {
         emit(readConfig())
         return () => {}
       },
       actions: {
+        'open-settings': () => {
+          ui.mode = 'settings'
+          ui.confirm = ''
+          return { refresh: true }
+        },
         save: (scope, event) => {
           const next = writeConfig(formValues(event))
           return { toast: `已保存 · 每轮 ${next.recallLimit} 条`, refresh: true }
         },
-      },
-    })
-
-    // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
-    ctx.dshGo.panel('memo', {
-      view: () => (ui.mode === 'detail' ? detailView() : listView()),
-      actions: {
         // 列表：点一条 → 切到详情（不写盘）
         'open-note': (scope, event) => {
           const id = argId(event)
@@ -244,6 +215,10 @@ export function installPanel(ctx) {
         back: () => {
           ui.mode = 'list'
           ui.confirm = ''
+          return { refresh: true }
+        },
+        'back-from-settings': () => {
+          ui.mode = 'list'
           return { refresh: true }
         },
         // 作废：第一次只进确认态
@@ -345,7 +320,13 @@ function listView() {
         submitLabel: '记下',
         children: [{ type: 'textField', label: '记一条', bind: 'data.newText', placeholder: '比如：以后插件都先核对加载状态再删' }],
       },
-      { type: 'actions', items: [{ label: '导出（复制）', action: 'export' }] },
+      {
+        type: 'actions',
+        items: [
+          { label: '设置', action: 'open-settings' },
+          { label: '导出（复制）', action: 'export' },
+        ],
+      },
     ],
   }
 }
@@ -401,4 +382,38 @@ function detailView() {
       { type: 'actions', items: buttons },
     ],
   }
+}
+
+/** 设置视图（合并进同一个面板的第三种状态）。 */
+function settingsView() {
+  return ({
+        v: 2,
+        type: 'stack',
+        title: '记忆本设置',
+        children: [
+          { type: 'callout', text: '改完点「保存设置」，下一轮就按新值走，不用重启引擎。', tone: 'info' },
+          {
+            type: 'form',
+            submit: 'save',
+            submitLabel: '保存设置',
+            children: [
+              { type: 'toggle', label: '总开关', bind: 'data.enabled' },
+              { type: 'toggle', label: '自动注入（回答前自动翻记忆）', bind: 'data.autoInject' },
+              { type: 'stepper', label: '每轮最多注入几条', bind: 'data.recallLimit', min: 1, max: 10, step: 1 },
+              { type: 'stepper', label: '注入字数上限', bind: 'data.injectBudget', min: 120, max: 2000, step: 20 },
+              { type: 'stepper', label: '最短提问长度', bind: 'data.minQueryChars', min: 1, max: 50, step: 1 },
+              { type: 'stepper', label: '自动淡忘天数（0 = 不淡忘）', bind: 'data.expireDays', min: 0, max: 3650, step: 10 },
+            ],
+          },
+          { type: 'actions', items: [{ label: '返回列表', action: 'back-from-settings', style: 'primary' }] },
+          {
+            type: 'keyValue',
+            items: [
+              ['版本', `local-memo ${readVersion()} · 内核 ${readNotes().length} 条记忆`],
+              ['数据位置', '~/.dsh/memo/notes.jsonl'],
+              ['说明', '原文是纯文本，可手改；设置只有这一处，插件详情页里没有表单'],
+            ],
+          },
+        ],
+      })
 }

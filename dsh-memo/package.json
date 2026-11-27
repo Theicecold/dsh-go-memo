@@ -28,18 +28,6 @@
     "contributes": {
       "panels": [
         {
-          "id": "settings",
-          "title": {
-            "zh": "记忆本设置",
-            "en": "Memory settings"
-          },
-          "icon": "settings",
-          "placement": [
-            "plugin",
-            "features"
-          ]
-        },
-        {
           "id": "memo",
           "title": {
             "zh": "记忆本",
