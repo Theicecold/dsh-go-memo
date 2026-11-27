@@ -84,8 +84,13 @@ ${label} 第 ${i} 次失败（网络抖动？），重试…`)
 pushWithRetry(['push', 'origin', 'HEAD'], '推送代码')
 pushWithRetry(['push', '--tags'], '推送标签')
 
-// 3) 发 Release
+// 3) 只有 minor / major 才发 Release；patch 只留 tag 与 CHANGELOG。
+//    理由：Releases 页是"版本"的门面，补丁级修复混进去就成了噪音。
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
-run('gh', ['release', 'create', `v${version}`, '--title', `v${version}${summary ? ` ${summary}` : ''}`, '--generate-notes', '--verify-tag'])
-
-console.log(`\n已发布 v${version}：https://github.com/Theicecold/dsh-memo/releases/tag/v${version}`)
+const patchLevel = Number(version.split('.')[2]) > 0
+if (patchLevel) {
+  console.log(`\nv${version} 是补丁级：已打 tag、写入 CHANGELOG，未在 Releases 页发布（只留 minor/major 当版本）。`)
+} else {
+  run('gh', ['release', 'create', `v${version}`, '--title', `v${version}${summary ? ` ${summary}` : ''}`, '--generate-notes', '--verify-tag'])
+  console.log(`\n已发布 v${version}：https://github.com/Theicecold/dsh-memo/releases/tag/v${version}`)
+}
