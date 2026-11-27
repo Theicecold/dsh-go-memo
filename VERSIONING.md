@@ -50,3 +50,16 @@
 | — | 本地另建的"版本快照" |
 
 **GitHub 是唯一版本真源**：历史、标签、Release 都在远端。本地删了重新 `git clone` 就回来。
+
+## 历史被重写过（2026-11-27）
+
+为了让「提交信息里也不再出现旧号」，用 `git filter-branch --msg-filter` 把 18 个提交的信息一并改写成 0.1.x，
+随后强推 master 并重建全部 16 个标签。因此**旧提交哈希全部失效**：
+
+| 备份 | 位置 |
+|---|---|
+| 改写前的分支 | `git log backup-pre-rewrite` |
+| 完整 bundle | `~/.dsh/dsh-memo-pre-rewrite.bundle`（61 KB，含全部分支与标签） |
+
+真要回到旧历史：`git clone ~/.dsh/dsh-memo-pre-rewrite.bundle old/` 即可。
+
