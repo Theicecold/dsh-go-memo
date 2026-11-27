@@ -30,7 +30,7 @@ const BOUNDS = {
 }
 
 /** 面板内部状态（进程内存，不落盘）。 */
-const ui = { tab: 'tree', cat: '', openId: '', confirm: '', query: '', range: 'all' }
+const ui = { entered: false, tab: 'tree', cat: '', openId: '', confirm: '', query: '', range: 'all' }
 
 /** 版本从本包 package.json 读，别再硬编码（曾被写死成 0.2.1，跟实际版本对不上）。 */
 function readVersion() {
@@ -194,6 +194,17 @@ export function installPanel(ctx) {
         return () => {}
       },
       actions: {
+        enter: () => {
+          ui.entered = true
+          ui.tab = 'tree'
+          return { refresh: true }
+        },
+        exit: () => {
+          ui.entered = false
+          ui.cat = ''
+          ui.openId = ''
+          return { refresh: true }
+        },
         'set-tab': (scope, event) => {
           const t = String(event?.value?.tab || 'tree')
           ui.tab = ['tree', 'graph', 'settings'].includes(t) ? t : 'tree'
@@ -342,6 +353,22 @@ function tabBar() {
 }
 
 function rootView() {
+  // 插件详情页里只占一行；点进来才展开三页签（避免详情页被一屏列表糊住）
+  if (!ui.entered) {
+    const all = readNotes().filter((n) => !n.deleted)
+    const tags = new Set()
+    for (const n of all) for (const t of n.tags || []) tags.add(t)
+    return {
+      v: 2,
+      type: 'stack',
+      children: [
+        {
+          type: 'list',
+          items: [{ title: '记忆与筛选', subtitle: `${all.length} 条 · ${tags.size} 个分类`, icon: 'note', action: 'enter' }],
+        },
+      ],
+    }
+  }
   if (ui.openId) return detailView()
   const body = ui.tab === 'graph' ? graphView() : ui.tab === 'settings' ? settingsView() : treeView()
   return { v: 2, type: 'stack', title: '记忆本', children: [tabBar(), body] }
