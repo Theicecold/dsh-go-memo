@@ -10,12 +10,55 @@
 //   ctx.on('system-prompt/assemble')  组装提示词时注入命中的记忆
 //   ctx.tools.register                四个工具
 //   webServer.register                设置页与接口
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { searchNotes, renderHits, memoRoot, memoFile, rebuildIndex } from './store.js'
+
+/**
+ * 取 schemastery。
+ *
+ * 本包是从工作区软链进 profile 的，Node 解析 import 时会先换成真实路径
+ * （/sdcard/...），那里没有 node_modules，裸导入会 ERR_MODULE_NOT_FOUND。
+ * 所以先试裸导入，失败就从 profile / 引擎安装里解析，再失败就放弃（插件仍然能跑，
+ * 只是详情页没有表单 —— 绝不让「画不出表单」拖垮记忆本身）。
+ */
+async function loadSchema() {
+  try {
+    return (await import('@deepseek-ai/schemastery')).default
+  } catch {}
+  const anchors = [
+    process.argv[1],
+    '/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    `${process.env.DSH_HOME || '/root/.dsh'}/profiles/web/package.json`,
+  ].filter(Boolean)
+  for (const anchor of anchors) {
+    try {
+      const resolved = createRequire(anchor).resolve('@deepseek-ai/schemastery')
+      return (await import(pathToFileURL(resolved).href)).default
+    } catch {}
+  }
+  return undefined
+}
+const z = await loadSchema()
 import { registerTools } from './tools.js'
 import { loadConfig, DEFAULTS } from './config.js'
 
 export const name = 'dsh-memo'
 export const inject = ['tools']
+
+/**
+ * 插件详情页（左侧栏 → 插件 → 本插件）里那张设置表单就是照这个 schema 画的。
+ * 字段与原生面板完全一致；两处都能改，**以原生面板写下的 config.json 为准**
+ * （表单的值在启动/重载时作为默认值参与合并）。
+ */
+export const Config = z?.object({
+  enabled: z.boolean().default(true).description('总开关：关掉后既不自动注入，也不再记录'),
+  autoInject: z.boolean().default(true).description('自动注入：回答前自动把命中的记忆递给我'),
+  recallLimit: z.number().min(1).max(10).step(1).default(4).description('每轮最多注入几条'),
+  injectBudget: z.number().min(120).max(2000).step(20).default(520).description('注入文本的字符上限'),
+  minQueryChars: z.number().min(1).max(50).step(1).default(6).description('最短提问长度：太短的话不去翻记忆'),
+  expireDays: z.number().min(0).max(3650).step(10).default(0).description('自动淡忘天数：超过就不参与注入，0 = 不淡忘'),
+})
 
 export { DEFAULTS }
 
@@ -49,7 +92,7 @@ function sessionIdOf(session) {
   return ''
 }
 
-export function apply(ctx, yamlConfig = {}) {
+export function apply(ctx, liveConfig = {}) {
   const env = process.env
   const warn = (msg) => {
     try {
@@ -60,9 +103,10 @@ export function apply(ctx, yamlConfig = {}) {
   }
 
   // 配置：yaml + 设置界面写的 config.json，改完立刻生效（不再读文件，直接用内存里的）
-  // 配置每次现读：原生面板（local-memo）保存后，下一轮就按新值走，不需要重启引擎。
+  // 配置来源有两处，合并顺序：DEFAULTS → 插件详情页表单（apply 的 config）→ config.json（原生面板）。
+  // 每次现读 config.json：原生面板保存后下一轮就按新值走，不需要重启。
   // config.json 不到 300 字节，读它的代价远小于「改了不生效」的困惑。
-  const getConfig = () => loadConfig(yamlConfig, env)
+  const getConfig = () => loadConfig(liveConfig, env)
 
   // 本轮状态：用户说了什么、这一轮注入过没有。
   // 「一轮只注入一次」而不是每个 assemble step 都推 —— 宿主每步都会重新组装，
