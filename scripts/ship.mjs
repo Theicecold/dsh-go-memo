@@ -25,10 +25,17 @@ function assertReleaseWorthy() {
   } catch {
     return // 还没有标签，第一次发版放行
   }
-  const files = execFileSync('git', ['diff', '--name-only', `${lastTag}..HEAD`], { cwd: root })
+  // 已提交的改动 + 工作区里还没提交的改动都算（否则「刚改完代码就发版」会被误拦）
+  const committed = execFileSync('git', ['diff', '--name-only', `${lastTag}..HEAD`], { cwd: root })
     .toString()
     .split('\n')
     .filter(Boolean)
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root })
+    .toString()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => l.slice(3).trim())
+  const files = [...new Set([...committed, ...dirty])]
   const meaningful = files.filter((f) => !/^(\.github\/|docs\/|.*\.md$)/.test(f))
   if (meaningful.length === 0) {
     console.error(`\n拒绝发版：自 ${lastTag} 以来只改了文档/CI（${files.length} 个文件），没有可感知的变化。`)

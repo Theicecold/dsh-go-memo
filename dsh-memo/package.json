@@ -1,6 +1,6 @@
 {
   "name": "dsh-memo",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "type": "module",
   "description": "记忆本内核：四个工具 + 自动注入（界面在 App 原生面板「记忆本」里，本包不要单独打开）",

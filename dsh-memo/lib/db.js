@@ -278,6 +278,19 @@ export const RELS = ['depends', 'conflicts', 'refines', 'synonym', 'same-topic']
 
 export function link(src, dst, rel, note, env) {
   if (!src || !dst || !RELS.includes(rel)) return null
+  // 同一条边重复建没有意义（v0.10.0 首次铺边时踩到过：同一对记忆出现两条 depends）
+  if (fs.existsSync(edgesPath(env))) {
+    for (const line of fs.readFileSync(edgesPath(env), 'utf8').split('\n')) {
+      const s = line.trim()
+      if (!s) continue
+      try {
+        const e = JSON.parse(s)
+        if (e.src === src && e.dst === dst && e.rel === rel) return { ...e, duplicate: true }
+      } catch {
+        /* 坏行忽略 */
+      }
+    }
+  }
   fs.mkdirSync(memoRoot(env), { recursive: true })
   const line = JSON.stringify({ src, dst, rel, note: clip(note || '', 120), ts: Date.now() })
   fs.appendFileSync(edgesPath(env), line + '\n')
