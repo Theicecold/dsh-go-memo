@@ -14,6 +14,29 @@ const run = (cmd, args, opts = {}) =>
 
 const want = process.argv[2]
 const summary = process.argv[3] || ''
+const force = process.argv.includes('--force')
+
+/** 护栏：自上个标签以来只改了文档/CI 的话，不该占一个版本号（直接 commit + push 即可）。 */
+function assertReleaseWorthy() {
+  if (force) return
+  let lastTag = ''
+  try {
+    lastTag = execFileSync('git', ['describe', '--tags', '--abbrev=0'], { cwd: root }).toString().trim()
+  } catch {
+    return // 还没有标签，第一次发版放行
+  }
+  const files = execFileSync('git', ['diff', '--name-only', `${lastTag}..HEAD`], { cwd: root })
+    .toString()
+    .split('\n')
+    .filter(Boolean)
+  const meaningful = files.filter((f) => !/^(\.github\/|docs\/|.*\.md$)/.test(f))
+  if (meaningful.length === 0) {
+    console.error(`\n拒绝发版：自 ${lastTag} 以来只改了文档/CI（${files.length} 个文件），没有可感知的变化。`)
+    console.error('直接 commit + push 就好；真要发版加 --force。')
+    process.exit(1)
+  }
+  console.log(`自 ${lastTag} 以来的实质改动：${meaningful.length} 个文件`)
+}
 if (!want) {
   console.error('用法：npm run ship -- <x.y.z|patch|minor|major> ["说明"]')
   process.exit(1)
@@ -32,6 +55,8 @@ try {
   console.error('gh 未登录，先 gh auth login')
   process.exit(1)
 }
+
+assertReleaseWorthy()
 
 // 1) 本地发版（含 commit + tag）
 run(process.execPath, [path.join(root, 'scripts', 'release.mjs'), want, summary])
