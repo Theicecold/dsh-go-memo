@@ -32,6 +32,15 @@ const BOUNDS = {
 /** 面板内部状态（进程内存，不落盘）。 */
 const ui = { mode: 'list', openId: '', confirm: '', query: '' }
 
+/** 版本从本包 package.json 读，别再硬编码（曾被写死成 0.2.1，跟实际版本对不上）。 */
+function readVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+  } catch {
+    return 'unknown'
+  }
+}
+
 const memoDir = () =>
   path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/root', '.dsh'), 'memo')
 const noteFile = () => path.join(memoDir(), 'notes.jsonl')
@@ -200,7 +209,7 @@ export function apply(ctx) {
           {
             type: 'keyValue',
             items: [
-              ['版本', `local-memo 0.2.1 · 内核 ${readNotes().length} 条记忆`],
+              ['版本', `local-memo ${readVersion()} · 内核 ${readNotes().length} 条记忆`],
               ['数据位置', '~/.dsh/memo/notes.jsonl'],
               ['说明', '原文是纯文本，可手改；插件详情页里也有同样的设置，以本面板为准'],
             ],
