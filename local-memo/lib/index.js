@@ -95,6 +95,11 @@ function writeConfig(next) {
 }
 
 function addNote(text, tags) {
+  const body = String(text || '').trim().slice(0, 2000)
+  if (!body) return null
+  const key = body.replace(/\s+/g, '')
+  const dup = readNotes().find((n) => !n.deleted && String(n.text || '').replace(/\s+/g, '') === key)
+  if (dup) return { ...dup, duplicate: true }
   const note = {
     id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     ts: Date.now(),
@@ -103,10 +108,8 @@ function addNote(text, tags) {
     session: '',
     deleted: false,
   }
-  if (!note.text) return null
-  const list = readNotes()
-  list.push(note)
-  writeNotes(list)
+  fs.mkdirSync(memoDir(), { recursive: true })
+  fs.appendFileSync(noteFile(), JSON.stringify(note) + '\n')
   return note
 }
 
@@ -121,7 +124,7 @@ function setDeleted(id, deleted) {
 }
 
 /** 彻底删除：从文件里真的抹掉（有二次确认才允许到这里）。 */
-function purge(id) {
+function purgeNote(id) {
   const list = readNotes()
   const next = list.filter((n) => n.id !== id)
   if (next.length === list.length) return null
@@ -172,7 +175,14 @@ export function apply(ctx) {
               { type: 'stepper', label: '自动淡忘天数（0 = 不淡忘）', bind: 'data.expireDays', min: 0, max: 3650, step: 10 },
             ],
           },
-          { type: 'keyValue', items: [['数据位置', '~/.dsh/memo/notes.jsonl'], ['说明', '原文是纯文本，可手改']] },
+          {
+            type: 'keyValue',
+            items: [
+              ['版本', `local-memo 0.2.1 · 内核 ${readNotes().length} 条记忆`],
+              ['数据位置', '~/.dsh/memo/notes.jsonl'],
+              ['说明', '原文是纯文本，可手改；插件详情页里也有同样的设置，以本面板为准'],
+            ],
+          },
         ],
       }),
       data: (scope, emit) => {
@@ -232,10 +242,18 @@ export function apply(ctx) {
             ui.confirm = 'purge'
             return { toast: '再点一次「确认删除」（不可恢复）', refresh: true }
           }
-          purge(note.id)
+          purgeNote(note.id)
           ui.mode = 'list'
           ui.confirm = ''
           return { toast: '已彻底删除', refresh: true }
+        },
+        add: (scope, event) => {
+          const v = formValues(event)
+          const text = String(v?.newText ?? v?.value ?? '').trim()
+          if (!text) return { toast: '先写点什么' }
+          const note = addNote(text, [])
+          if (!note) return { toast: '没写进去' }
+          return note.duplicate ? { toast: '已经有这条了', refresh: true } : { toast: '已记下', refresh: true }
         },
         export: () => {
           const raw = readNotes().filter((n) => !n.deleted).map((n) => JSON.stringify(n)).join('\n')
@@ -274,6 +292,12 @@ function listView() {
       items.length
         ? { type: 'list', items }
         : { type: 'emptyState', title: '还是空的', description: '说一句「记住…」，或长按我的回复选「记到记忆本」' },
+      {
+        type: 'form',
+        submit: 'add',
+        submitLabel: '记下',
+        children: [{ type: 'textField', label: '记一条', bind: 'data.newText', placeholder: '比如：以后插件都先核对加载状态再删' }],
+      },
       { type: 'actions', items: [{ label: '导出（复制）', action: 'export' }] },
     ],
   }

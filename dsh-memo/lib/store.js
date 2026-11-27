@@ -41,15 +41,29 @@ export function readNotes(env) {
   return out
 }
 
-/** 追加一条。返回落盘后的记录。 */
+/**
+ * 追加一条。返回落盘后的记录。
+ *
+ * 两道护栏：
+ *   · 同一条内容（忽略空白与大小写）已经在库里且没作废 → 不重复写，返回已有那条并标 duplicate，
+ *     免得「记住这个」被说两次就在库里堆两条一样的。
+ *   · 单条正文上限 2000 字，超出截断（记忆本该是短句集合，不是文档仓库）。
+ */
 export function addNote({ text, tags = [], session = '' }, env) {
   const dir = memoRoot(env)
   ensure(dir)
+  const body = String(text || '').trim().slice(0, MAX_NOTE_CHARS)
+  if (!body) return null
+
+  const key = normalize(body)
+  const existing = readNotes(env).find((n) => !n.deleted && normalize(n.text) === key)
+  if (existing) return { ...existing, duplicate: true }
+
   const now = Date.now()
   const note = {
     id: `m_${now}_${Math.random().toString(36).slice(2, 7)}`,
     ts: now,
-    text: String(text || '').trim(),
+    text: body,
     tags: (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8),
     session: session || '',
     deleted: false,
@@ -57,6 +71,17 @@ export function addNote({ text, tags = [], session = '' }, env) {
   fs.appendFileSync(memoFile('notes.jsonl', env), JSON.stringify(note) + '\n')
   rebuildIndex(env)
   return note
+}
+
+/** 单条记忆的正文上限。 */
+export const MAX_NOTE_CHARS = 2000
+
+/** 判重用的归一化：去掉所有空白、统一大小写、去掉句末标点差异。 */
+export function normalize(text) {
+  return String(text || '')
+    .replace(/\s+/g, '')
+    .replace(/[。！？!?.,，、；;：:]+$/g, '')
+    .toLowerCase()
 }
 
 /** 软删除（保留原文，只打标记），可 restore。 */

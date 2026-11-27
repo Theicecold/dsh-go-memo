@@ -152,6 +152,11 @@ export function apply(ctx, liveConfig = {}) {
       if (hits.length === 0) return next()
       const body = renderHits(hits, cfg.injectBudget)
       if (!body) return next()
+      // 宿主版本不同，assembly 的形状也可能不同：拿不到 contexts 就安静放弃，别把整轮对话搞挂
+      if (!Array.isArray(assembly?.contexts)) {
+        warn('assembly.contexts 不可用，本轮跳过注入')
+        return next()
+      }
       assembly.contexts.push({ name: 'dsh-memo', text: body })
       ctx.logger?.info?.(`dsh-memo: 注入 ${hits.length} 条`)
     } catch (error) {

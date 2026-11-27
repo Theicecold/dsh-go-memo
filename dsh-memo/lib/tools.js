@@ -1,8 +1,18 @@
 // 四个工具：记、查、忘、看目录。
 // 每一个都返回 { summary }，summary 是一句人话，模型和界面都直接能读。
-import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile, renderHits } from './store.js'
+import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile } from './store.js'
 
 const textOut = (body) => [{ type: 'text', text: String(body ?? '') }]
+
+/** 一条记忆压成一行：日期 + 标签 + 正文（截断），工具输出里用。 */
+function oneLine(note) {
+  const d = new Date(note.ts)
+  const p = (x) => String(x).padStart(2, '0')
+  const date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  const tags = (note.tags || []).length ? `[${note.tags.join('/')}] ` : ''
+  const text = String(note.text || '').replace(/\s+/g, ' ').trim()
+  return `${date} ${tags}${text.length > 120 ? `${text.slice(0, 119)}…` : text}`
+}
 
 const OUT = {
   schema: { type: 'object', additionalProperties: true, properties: { summary: { type: 'string' } } },
@@ -35,7 +45,9 @@ export function registerTools(tools, deps) {
     output: OUT,
     async execute(args) {
       const note = addNote({ text: args?.text, tags: args?.tags || [], session: deps.session() }, env)
-      return { id: note.id, summary: `已记住（${note.id}）：${note.text}\n目录已更新：${memoFile('INDEX.md', env)}` }
+      if (!note) return { ok: false, summary: '这条内容是空的，没有写入。' }
+      if (note.duplicate) return { id: note.id, ok: true, summary: `记忆本里已经有这条了（${note.id}），没有重复写入：${oneLine(note)}` }
+      return { id: note.id, ok: true, summary: `已记住（${note.id}）：${oneLine(note)}\n目录已更新：${memoFile('INDEX.md', env)}` }
     },
   })
 
@@ -56,7 +68,7 @@ export function registerTools(tools, deps) {
       const limit = Math.min(20, Math.max(1, Number(args?.limit) || 5))
       const hits = searchNotes(args?.query, env, limit, { expireDays: deps.config?.().expireDays })
       if (hits.length === 0) return { hits: 0, summary: `记忆本里没有和「${args?.query}」相关的内容。` }
-      const lines = hits.map((h, i) => `${i + 1}. ${h.note.id} ${renderHits([h]).split('\n')[1] || h.note.text}`)
+      const lines = hits.map((h, i) => `${i + 1}. ${h.note.id} ${oneLine(h.note)}`)
       return { hits: hits.length, summary: `命中 ${hits.length} 条：\n${lines.join('\n')}` }
     },
   })
@@ -93,7 +105,7 @@ export function registerTools(tools, deps) {
       const c = deps.config?.() || {}
       return {
         total,
-        summary: `记忆本共 ${total} 条，存在 ${memoRoot(env)}\n自动注入：${c.autoInject ? '开' : '关'} · 每轮 ${c.recallLimit} 条 / ${c.injectBudget} 字 · 淡忘 ${c.expireDays || '不'}·设置页 /dsh-memo\n${recent.join('\n') || '（还空着）'}`,
+        summary: `记忆本共 ${total} 条，存在 ${memoRoot(env)}\n自动注入：${c.autoInject ? '开' : '关'} · 每轮 ${c.recallLimit} 条 / ${c.injectBudget} 字 · 淡忘 ${c.expireDays || '不'}（设置：App 侧栏 → 插件 → 记忆本内核）\n${recent.join('\n') || '（还空着）'}`,
       }
     },
   })
