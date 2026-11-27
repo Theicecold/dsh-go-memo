@@ -15,6 +15,17 @@ const run = (cmd, args, opts = {}) =>
 const want = process.argv[2]
 const summary = process.argv[3] || ''
 const force = process.argv.includes('--force')
+const confirmed = process.argv.includes('--confirm')
+
+// 发版必须由用户明确要求：没带 --confirm 一律拒绝。
+// 规则来源：YG 2026-11-27「我让你发版本你才发」。
+if (!confirmed) {
+  console.error('\n拒绝发版：版本号只在你明确要求时才动。')
+  console.error('要发版请带 --confirm（我会先取得你的同意）：')
+  console.error('  npm run ship -- patch "说明" --confirm')
+  console.error('不打算发版就直接：git add -A && git commit -m "…" && git push')
+  process.exit(1)
+}
 
 /** 护栏：自上个标签以来只改了文档/CI 的话，不该占一个版本号（直接 commit + push 即可）。 */
 function assertReleaseWorthy() {
