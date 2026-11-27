@@ -1,0 +1,20 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 环境信息
+        run: node -v && node -e "require('node:sqlite'); console.log('node:sqlite 可用')"
+      - name: 冒烟测试（写入/判重/检索/淡忘/配置）
+        run: node test/smoke.mjs
+      - name: 主题层与图谱测试
+        run: node test/graph.mjs
