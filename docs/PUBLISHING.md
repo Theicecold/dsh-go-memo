@@ -33,8 +33,17 @@ git config credential.helper store      # 明文存到 ~/.git-credentials（手�
 
 ## 本地护栏（替代分支保护）
 
-免费私有仓不支持分支保护，所以用 git 钩子替代：`.githooks/pre-push` 会在每次推送前跑测试，
-失败就拦住（`git config core.hooksPath .githooks` 已设置，克隆后需要执行一次）。
+免费私有仓不支持分支保护，所以用 git 钩子替代：`.githooks/pre-push` 在每次推送前跑测试，失败就拦住。
+
+装法：
+
+```bash
+npm run hooks:install
+```
+
+**注意**：不能直接把 `core.hooksPath` 指向仓库里的 `.githooks/`——手机存储是 FUSE 挂载，
+`chmod +x` 不生效，git 会提示 `hook was ignored because it's not set as executable`。
+所以安装脚本会把钩子复制到 `$DSH_HOME/git-hooks/dsh-memo/`（proot 内部，支持执行位）再启用。
 
 ## 每次发版
 
