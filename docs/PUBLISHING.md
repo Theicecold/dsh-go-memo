@@ -66,6 +66,18 @@ dsh plugin --profile web add "$(pwd)/local-memo"
 然后把 `dsh-memo`、`local-memo` 加进 `~/.dsh/profiles/web/package.json` 的
 `dsh.profile.bundles`，重启引擎。
 
+## 可见性与脱敏（2026-11-29 复核）
+
+- 仓库当前是 **private**（`gh repo view --json isPrivate` 返回 true；匿名访问 `api.github.com/repos/…` 返回 404）。
+- 已推送的历史里**没有**任何私人称呼或真实地名；要留意的是「以后新提交的内容」。
+- 发布前脱敏口径：
+  - 代码里不写任何具体人名：来源标签读 `config.json` 的 `eventSources`（默认只有平台名「微信」）。
+  - 注释、文档、测试夹具里的人名地名一律用虚构示例（阿青 / 云州市青山区·白鹭区）。
+  - 本机的敏感词名单在 `$DSH_HOME/git-hooks/dsh-memo/deny.txt`，**不进仓库**。
+- `.githooks/pre-push` 现在两道闸：敏感词 → 测试。命中就拦住推送（实测可拦）。
+  改了钩子记得 `npm run hooks:install` 重新装到 `$DSH_HOME/git-hooks/dsh-memo/`。
+- `HANDOFF.md`（内部交接文档）已进 `.gitignore`。
+
 ## 还没做的
 
 - CI（GitHub Actions）：现在测试是本地 `npm test`；要 CI 得先确认 Actions 上也能跑

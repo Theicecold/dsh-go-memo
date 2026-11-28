@@ -1,7 +1,6 @@
 {
-  "name": "dsh-memo",
+  "name": "@theicecold/dsh-memo",
   "version": "0.10.0",
-  "private": true,
   "type": "module",
   "description": "记忆本：长期记忆（工具 + 每轮注入 + 主题/图谱索引 + App 原生面板，一个包全包）",
   "main": "lib/index.js",
@@ -30,15 +29,15 @@
         {
           "id": "memo",
           "title": {
-            "zh": "记忆与筛选",
-            "en": "Memories"
+            "zh": "记忆本",
+            "en": "Memory"
           },
           "icon": "note",
           "placement": [
-            "plugin",
+            "session.tab",
+            "chat.panel",
             "features"
-          ],
-          "presentation": "sheet"
+          ]
         }
       ],
       "message.actions": [
@@ -46,11 +45,14 @@
           "id": "save-message",
           "label": {
             "zh": "记到记忆本",
-            "en": "Save to memory"
+            "en": "Save memory"
           },
           "icon": "save"
         }
       ]
     }
+  },
+  "engines": {
+    "dsh": ">=0.2.0"
   }
 }

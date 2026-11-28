@@ -1,21 +1,46 @@
 # 记忆本（dsh-memo）
 
-给 dsh-go（Android 版 DeepSeek Harness）用的长期记忆：纯文本、零依赖、不调模型、不要 API Key。
+给 dsh-go（Android 版 DeepSeek Harness）用的长期记忆：**轻量、实用、可靠**。
 
-一个仓库两个包：
+纯文本存储、零 npm 依赖、不调任何外部 API。语义检索用的模型跑在本机（22.9MB，CPU 推理），
+**不联网、不需要 API Key**；不装它也能用，只是退回词面检索。
 
-| 目录 | 包名 | 干什么 |
+## 三个数
+
+| | 值 |
+|---|---|
+| 磁盘 | 89 MB（模型 24 + 推理运行时 63 + 数据 1.8） |
+| 内存 | 峰值 37.7 MB，空闲 5 分钟自动释放 |
+| 速度 | 冷启动 488ms，查询 18ms，建库一次性 30 秒 |
+
+只想省到 26MB？两条路：
+- 不装 `onnxruntime`（`pip` 那一步跳过）→ 只用词面检索，准确率从 100% 掉到 73%
+- 装了但不用：`config.json` 里设 `"semantic": "off"` → 省 37MB 常驻内存，磁盘照旧
+
+一个包全包：工具 + 每轮自动注入 + App 原生面板 + 长按回复「记到记忆本」，
+都在 `dsh-memo/` 里（面板由包内 `dshGo` 字段声明，不需要额外装第二个包）。
+
+数据全在这个目录里：
+
+```
+$DSH_HOME/memo/notes.jsonl      一行一条，人和模型都能直接改（唯一真源）
+$DSH_HOME/memo/config.json      设置面板写的那份，内核每轮现读
+$DSH_HOME/memo/INDEX.md         自动生成的目录
+$DSH_HOME/memo/embeddings.bin   向量缓存，删了 30 秒重建
+$DSH_HOME/memo/cards.jsonl      事件卡，派生数据，可重建
+$DSH_HOME/memo/backups/         自动快照，保留最近 10 份
+$DSH_HOME/memo/index.sqlite     检索索引，可重建
+```
+
+## 已知限制（诚实列出）
+
+| 限制 | 影响 | 现状 |
 |---|---|---|
-| `dsh-memo/` | `dsh-memo` | **内核**：四个工具（记/查/忘/列）+ 每轮自动注入 |
-| `local-memo/` | `local-memo` | **原生界面**：App 内的「记忆本设置」「记忆本」面板 + 长按回复「记到记忆本」 |
-
-两边共用同一本账：
-
-```
-$DSH_HOME/memo/notes.jsonl   一行一条，人和模型都能直接改
-$DSH_HOME/memo/config.json   设置面板写的那份，内核每轮现读
-$DSH_HOME/memo/INDEX.md      自动生成的目录
-```
+| **源数据会错** | 从聊天记录自动提取的事实可能错（实测两次：住址写成学校、见面日期差两个月） | 每条带出处 id + 时间，用户能当场纠正；系统自己发现不了「内容错」 |
+| **锁只管本机** | 文件锁是单机的。同一份数据被两台设备同时写会互相覆盖 | 不要在多台设备上共享同一个 `$DSH_HOME` |
+| **语义矛盾抓不到** | 「她住青山」vs「她在青山上学」余弦只有 0.7，落在噪音区 | 只报「措辞几乎一样」的重复（≥0.90） |
+| **事件卡约 30% 串味** | 24M 模型分不清「同一件事」和「同一个人不同事」 | 单卡上限压到 4 条限制传播；换 bge-base 可改善但要 100MB |
+| **口语化查询接不住** | 「怎么让它别胡思乱想」这类，正确答案分数反而更低 | 低置信时提示模型自己换措辞重查（实测 92% vs 75%） |
 
 ## 设计规矩
 
@@ -24,25 +49,52 @@ $DSH_HOME/memo/INDEX.md      自动生成的目录
 3. **软删除优先**：作废只是打标记，随时能恢复；真要抹掉才用「彻底删除」。
 4. **不跨面板跳转**：列表/详情是同一个面板的两种状态，避免跳转失败。
 
+## 运行环境
+
+- **dsh-go（Android 版 App）0.2.0 或更新**——原生面板和长按菜单是 App 侧的接口，桌面版 dsh 里不会出现。
+- Node 22+（用到内置 `node:sqlite`）。
+- 可选：`python3` + `onnxruntime`（只有语义检索需要，不装就退回词面检索）。
+
 ## 安装
 
 ```sh
+git clone https://github.com/Theicecold/dsh-memo.git
+cd dsh-memo
 dsh plugin --profile web add "$(pwd)/dsh-memo"
-dsh plugin --profile web add "$(pwd)/local-memo"
 ```
 
-装完把两个包名加进 `~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles`，
-然后重启引擎（`lib/` 改动都要重启；只改清单不用）。
+安装脚本会把 `dsh-memo` 写进 profile 的 `package.json`；没有自动写的话，手动加进
+`~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles`，然后**重启引擎**（`lib/` 改动都要重启）。
+
+### 语义检索（可选，装了更准）
+
+```sh
+pip install onnxruntime          # 推理运行时，约 63MB
+node scripts/fetch-model.mjs     # 下载 bge-small-zh-v1.5 量化模型，约 23MB
+```
+
+跳过这两步也能用：`semantic: "auto"` 在找不到模型时会静默降级成词面检索。
+想彻底关掉语义检索：设置里把「语义检索」改成 `off`（省 37MB 常驻内存）。
+
+### 导出目录
+
+备份和导出的默认落点是 Android 的 `Download/DSH-Go/`；别的环境会落到 `~/Downloads/DSH-Go/`。
+想改：设环境变量 `DSH_MEMO_EXPORT_DIR`。
 
 ## 工具
+
+共 15 个工具。
 
 | 层 | 工具 | 用途 |
 |---|---|---|
 | L0 | `memo_topic`（无参） | 主题目录：每类几条、最近更新 |
 | L1 | `memo_topic(topic)` | 该主题按分组整理，每条一行 + id |
 | L2 | `memo_get(id)` | 原文 + 标签/别名 + 关系邻居 |
-| — | `memo_search` / `memo_remember` / `memo_forget` / `memo_list` | 词面检索 / 写入 / 作废 / 目录 |
+| 基本 | `memo_remember` / `memo_search` / `memo_forget` / `memo_list` / `memo_update` | 写入 / 检索 / 作废 / 目录 / 纠正 |
 | 图 | `memo_link` / `memo_neighbors` | 建边（5 种关系）/ 查 1 跳邻居 |
+| 整理 | `memo_batch` / `memo_merge` / `memo_conflicts` / `memo_doctor` | 批量清洗 / 合并 / 矛盾检测 / 体检 |
+| 自动提取 | `memo_candidates` | 看模型提取出来的候选，确认后才入库 |
+| 备份 | `memo_export` | 导出可回灌的备份（带 sha256 校验） |
 
 ## 三层渐进披露
 
@@ -65,6 +117,10 @@ L0 主题目录（每轮注入 ~260 字上限）
 写入只有三个入口（工具 / 面板 / 长按回复），所以「该记的没记」是真实风险。
 `archiveEvery`（默认 12 轮）会在每 N 轮用户消息后注入一句提醒，让我检查本轮有没有新的
 事实、口径或踩坑需要归档；`0` 关闭。提醒只出现在命中那一轮，不常驻。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
 
 ## 版本
 

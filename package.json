@@ -4,7 +4,7 @@
   "version": "0.10.0",
   "description": "记忆本：dsh-memo（内核）+ local-memo（原生界面）",
   "scripts": {
-    "test": "node test/smoke.mjs && node test/graph.mjs",
+    "test": "node test/smoke.mjs && node test/graph.mjs && node test/integrity.mjs && node dsh-memo/test/contradictions.mjs",
     "test:smoke": "node test/smoke.mjs",
     "test:graph": "node test/graph.mjs",
     "mine": "node scripts/mine-sessions.mjs",
@@ -12,6 +12,12 @@
     "ship": "node scripts/ship.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
     "distill": "node scripts/distill.mjs",
-    "ingest:chat": "node scripts/ingest-chat.mjs"
+    "ingest:chat": "node scripts/ingest-chat.mjs",
+    "test:integrity": "node test/integrity.mjs",
+    "test:contradictions": "node dsh-memo/test/contradictions.mjs",
+    "test:cards": "node dsh-memo/test/cards-eval.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.2.0"
   }
 }
