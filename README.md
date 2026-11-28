@@ -58,7 +58,7 @@ $DSH_HOME/memo/index.sqlite     检索索引，可重建
 ## 安装
 
 ```sh
-git clone https://github.com/Theicecold/dsh-memo.git
+git clone https://github.com/Theicecold/dsh-go-memo.git
 cd dsh-memo
 dsh plugin --profile web add "$(pwd)/dsh-memo"
 ```

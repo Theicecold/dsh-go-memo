@@ -65,11 +65,11 @@
   "author": "YG <zyllovelys@users.noreply.github.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Theicecold/dsh-memo.git"
+    "url": "git+https://github.com/Theicecold/dsh-go-memo.git"
   },
-  "homepage": "https://github.com/Theicecold/dsh-memo#readme",
+  "homepage": "https://github.com/Theicecold/dsh-go-memo#readme",
   "bugs": {
-    "url": "https://github.com/Theicecold/dsh-memo/issues"
+    "url": "https://github.com/Theicecold/dsh-go-memo/issues"
   },
   "keywords": [
     "dsh",

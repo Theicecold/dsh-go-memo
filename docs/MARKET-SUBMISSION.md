@@ -66,7 +66,7 @@ cd dsh-memo && npm publish --access public
 | 包名 | `dsh-go-memo` |
 | 显示名 | 记忆本 / Memory Book |
 | 分类 | productivity（`dshGo` 里可加分类标签） |
-| 仓库 | https://github.com/Theicecold/dsh-memo |
+| 仓库 | https://github.com/Theicecold/dsh-go-memo |
 | 许可 | MIT |
 | 最低 App 版本 | dsh-go 0.2.0+（原生面板与消息菜单依赖 App 侧 `dshGo` 桥接） |
 | 最低 DSH | `engines.dsh: >=0.2.0` |
