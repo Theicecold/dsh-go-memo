@@ -1,6 +1,6 @@
 {
   "name": "@zyllovelys/dsh-memo",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "type": "module",
   "description": "记忆本：长期记忆（工具 + 每轮注入 + 主题/图谱索引 + App 原生面板，一个包全包）",
   "main": "lib/index.js",
@@ -61,5 +61,23 @@
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public"
-  }
+  },
+  "license": "MIT",
+  "author": "YG <zyllovelys@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Theicecold/dsh-memo.git"
+  },
+  "homepage": "https://github.com/Theicecold/dsh-memo#readme",
+  "bugs": {
+    "url": "https://github.com/Theicecold/dsh-memo/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-go",
+    "memory",
+    "long-term-memory",
+    "plugin",
+    "local-first"
+  ]
 }
