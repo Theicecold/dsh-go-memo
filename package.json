@@ -1,8 +1,8 @@
 {
-  "name": "dsh-memo-workspace",
+  "name": "dsh-go-memo-workspace",
   "private": true,
   "version": "0.10.0",
-  "description": "记忆本：dsh-memo（内核）+ local-memo（原生界面）",
+  "description": "记忆本：dsh-go-memo（内核 + App 原生面板，一个包全包）",
   "scripts": {
     "test": "node test/smoke.mjs && node test/graph.mjs && node test/integrity.mjs && node dsh-go-memo/test/contradictions.mjs",
     "test:smoke": "node test/smoke.mjs",
