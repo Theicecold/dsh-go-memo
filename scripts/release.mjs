@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const targets = ['package.json', 'dsh-memo/package.json', 'local-memo/package.json']
+const targets = ['package.json', 'dsh-go-memo/package.json', 'local-memo/package.json']
 
 function readVersion() {
   return JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version

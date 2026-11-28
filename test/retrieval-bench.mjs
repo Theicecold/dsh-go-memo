@@ -9,9 +9,9 @@
 //
 // 用法：node test/retrieval-bench.mjs
 //    有模型才会跑 C；没模型就只比 A/B，并提示去装。
-import { searchNotes, noteKind, readNotes } from '../dsh-memo/lib/store.js'
-import { recallSemantic, semanticStatus } from '../dsh-memo/lib/semantic.mjs'
-import { shutdown } from '../dsh-memo/lib/embed.mjs'
+import { searchNotes, noteKind, readNotes } from '../dsh-go-memo/lib/store.js'
+import { recallSemantic, semanticStatus } from '../dsh-go-memo/lib/semantic.mjs'
+import { shutdown } from '../dsh-go-memo/lib/embed.mjs'
 
 const env = process.env.DSH_HOME ? process.env : { ...process.env, DSH_HOME: '/root/.dsh' }
 

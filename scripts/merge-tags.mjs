@@ -16,7 +16,7 @@ const map = (tag) => {
 }
 const dry = process.argv.includes('--dry')
 import fs from 'node:fs'
-const { readNotes, memoFile } = await import('../dsh-memo/lib/store.js')
+const { readNotes, memoFile } = await import('../dsh-go-memo/lib/store.js')
 const list = readNotes(process.env)
 const before = new Set(); const after = new Set()
 for (const n of list) {

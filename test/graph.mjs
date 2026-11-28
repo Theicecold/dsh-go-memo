@@ -7,8 +7,8 @@ import assert from 'node:assert/strict'
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-graph-'))
 const env = { DSH_HOME: tmp }
 
-const store = await import('../dsh-memo/lib/store.js')
-const db = await import('../dsh-memo/lib/db.js')
+const store = await import('../dsh-go-memo/lib/store.js')
+const db = await import('../dsh-go-memo/lib/db.js')
 
 let pass = 0
 const ok = (name, fn) => {

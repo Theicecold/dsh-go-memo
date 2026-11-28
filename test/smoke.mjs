@@ -8,8 +8,8 @@ import assert from 'node:assert/strict'
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-smoke-'))
 const env = { DSH_HOME: tmp }
 
-const store = await import('../dsh-memo/lib/store.js')
-const config = await import('../dsh-memo/lib/config.js')
+const store = await import('../dsh-go-memo/lib/store.js')
+const config = await import('../dsh-go-memo/lib/config.js')
 
 let pass = 0
 const ok = (name, fn) => {

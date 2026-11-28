@@ -10,8 +10,8 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const storePath = path.resolve(here, '../dsh-memo/lib/store.js')
-const integrityPath = path.resolve(here, '../dsh-memo/lib/integrity.mjs')
+const storePath = path.resolve(here, '../dsh-go-memo/lib/store.js')
+const integrityPath = path.resolve(here, '../dsh-go-memo/lib/integrity.mjs')
 
 const store = await import(storePath)
 const integrity = await import(integrityPath)

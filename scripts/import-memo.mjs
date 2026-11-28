@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 const file = process.argv[2]
 if (!file) { console.error('用法：node scripts/import-memo.mjs <导出文件.md>'); process.exit(1) }
-const { readNotes, addNote } = await import('../dsh-memo/lib/store.js')
+const { readNotes, addNote } = await import('../dsh-go-memo/lib/store.js')
 const lines = fs.readFileSync(file, 'utf8').split('\n')
 const existing = new Set(readNotes(process.env).map((n) => String(n.text).trim()))
 let added = 0; let skipped = 0

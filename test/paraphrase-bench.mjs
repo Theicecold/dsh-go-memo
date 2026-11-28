@@ -2,9 +2,9 @@
 // 用户说话不会复制记忆里的措辞（「怎么让它别胡思乱想」vs 记忆里的「关闭思考」），
 // 词面检索在这种查询上掉到 42%，本地语义 75%。
 // 用法：node test/paraphrase-bench.mjs
-import { searchNotes, noteKind } from '../dsh-memo/lib/store.js'
-import { recallSemantic } from '../dsh-memo/lib/semantic.mjs'
-import { shutdown } from '../dsh-memo/lib/embed.mjs'
+import { searchNotes, noteKind } from '../dsh-go-memo/lib/store.js'
+import { recallSemantic } from '../dsh-go-memo/lib/semantic.mjs'
+import { shutdown } from '../dsh-go-memo/lib/embed.mjs'
 const env = process.env.DSH_HOME ? process.env : { ...process.env, DSH_HOME: '/root/.dsh' }
 
 // 每条都是「人话」，刻意避开记忆里原来的措辞

@@ -20,7 +20,7 @@
 //   node scripts/backup-import.mjs <file>     # 真的导入（先自动备份现有数据）
 import fs from 'node:fs'
 import path from 'node:path'
-import { exportDir } from '../dsh-memo/lib/store.js'
+import { exportDir } from '../dsh-go-memo/lib/store.js'
 import os from 'node:os'
 import crypto from 'node:crypto'
 

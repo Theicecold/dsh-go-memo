@@ -22,7 +22,7 @@
 cd "/sdcard/DSH工作区/插件"
 
 # ① 包名
-#    dsh-memo/package.json       name: "dsh-go-memo"，并删掉 "private": true
+#    dsh-go-memo/package.json       name: "dsh-go-memo"，并删掉 "private": true
 # ② 插件树条目
 #    dsh-memo/cordis.patch.yml   insert 里的 name: "dsh-go-memo"（id 保持 dsh-memo）
 # ③ 本机 profile（否则下次重启内核插件加载不到）
@@ -30,7 +30,7 @@ cp /root/.dsh/profiles/web/package.json /tmp/profile-package.json.bak
 #    dependencies 里的键 "dsh-memo" → "dsh-go-memo"
 #    dsh.profile.bundles 数组里的 "dsh-memo" → "dsh-go-memo"
 
-dsh plugin --profile web add "/sdcard/DSH工作区/插件/dsh-memo"
+dsh plugin --profile web add "/sdcard/DSH工作区/插件/dsh-go-memo"
 ls -la /root/.dsh/profiles/web/node_modules/@theicecold/   # 应看到 dsh-memo -> 工作区
 ```
 

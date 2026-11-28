@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { searchNotes, readNotes } from '../dsh-memo/lib/store.js'
+import { searchNotes, readNotes } from '../dsh-go-memo/lib/store.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const file = path.join(root, 'data', 'eval-queries.json')
