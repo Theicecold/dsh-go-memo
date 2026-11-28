@@ -7,3 +7,13 @@ data/
 *.bak
 *.bak-*
 *.orig
+
+# Python 侧车产生的缓存
+__pycache__/
+*.pyc
+
+# 内部交接文档（含使用者的私人上下文），不进仓库
+HANDOFF.md
+
+# 面板旧版快照（本地对照用，不进仓库）
+backup/

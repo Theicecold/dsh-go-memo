@@ -1,10 +1,33 @@
 #!/bin/sh
-# 推之前先跑测试：测试不过就不让推（免费私有仓没有分支保护，用这个替代）。
+# 推之前两道闸：① 私人称呼/真实地名  ② 测试。任一不过就不让推。
+# （免费私有仓没有分支保护，用这个替代。）
 # 只在推「非标签」时跑，避免 `git push --tags` 再跑一遍。
+#
+# 敏感词名单**不放在仓库里**：仓库里写死就等于把要保护的东西又交出去了。
+# 名单放在本机 $DSH_HOME/git-hooks/dsh-memo/deny.txt（一行一个，「|」分隔），
+# 没有这个文件就跳过这道闸（别人的机器上不会误伤）。
+
+DENY_FILE="${DSH_HOME:-$HOME/.dsh}/git-hooks/dsh-memo/deny.txt"
+BAD=''
+[ -f "$DENY_FILE" ] && BAD=$(tr -d '\r' <"$DENY_FILE" | grep -v '^[[:space:]]*$' | paste -sd'|' -)
+
 while read -r local_ref local_sha remote_ref remote_sha; do
   case "$local_ref" in
     refs/tags/*) continue ;;
   esac
+
+  if [ -n "$BAD" ]; then
+    echo "pre-push: 检查提交里有没有私人称呼/真实地名…"
+    hits=$(git grep -nE "$BAD" HEAD -- . 2>/dev/null | head -5)
+    if [ -n "$hits" ]; then
+      echo "pre-push: 命中敏感词，已阻止推送："
+      echo "$hits"
+      echo "pre-push: 改掉再推（名单在 $DENY_FILE）"
+      exit 1
+    fi
+    echo "pre-push: 干净"
+  fi
+
   echo "pre-push: 跑测试（$(basename "$local_ref")）…"
   node test/smoke.mjs || { echo "pre-push: 冒烟测试失败，已阻止推送"; exit 1; }
   node test/graph.mjs || { echo "pre-push: 主题/图谱测试失败，已阻止推送"; exit 1; }

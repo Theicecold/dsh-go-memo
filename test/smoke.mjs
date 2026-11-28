@@ -112,9 +112,16 @@ ok('配置默认值', () => {
     autoInject: true,
     recallLimit: 4,
     injectBudget: 520,
+    minScore: 1,
     minQueryChars: 6,
     expireDays: 0,
     archiveEvery: 12,
+    semantic: 'auto',
+    extract: 'off',
+    extractEvery: 3,
+    extractMinChars: 20,
+    extractApi: { baseURL: 'https://api.deepseek.com/v1', apiKey: '', model: 'deepseek-chat' },
+    eventSources: ['微信'],
   })
 })
 
@@ -128,6 +135,56 @@ ok('配置越界会被夹住', () => {
 ok('config.json 优先于默认值', () => {
   const merged = config.loadConfig({ recallLimit: 2 }, env)
   assert.equal(merged.recallLimit, 10)
+})
+
+// ── 分池 ─────────────────────────────────────────────
+ok('分池：来源标签归 event，其余归 fact', () => {
+  // 来源名单走配置：这里显式给一份，验证「名单里有的归 event」
+  store.setEventSources(['阿青', '微信'])
+  assert.equal(store.noteKind({ text: 'x', tags: ['阿青'] }), 'event')
+  assert.equal(store.noteKind({ text: 'x', tags: ['微信'] }), 'event')
+  assert.equal(store.noteKind({ text: 'x', tags: ['插件'] }), 'fact')
+  // 显式写过 kind 就听它的，不再猜
+  assert.equal(store.noteKind({ text: 'x', tags: ['阿青'], kind: 'fact' }), 'fact')
+})
+
+ok('分池检索：kind 过滤不串池', () => {
+  store.addNote({ text: '她说今晚想吃火锅，别忘了', tags: ['阿青'] }, env)
+  store.addNote({ text: '今天她心情不错，聊到很晚', tags: ['阿青'] }, env)
+  store.addNote({ text: '她说明天要早起坐车回家', tags: ['阿青'] }, env)
+  store.addNote({ text: '她问我要不要一起吃晚饭', tags: ['阿青'] }, env)
+  store.addNote({ text: '火锅相关配置在 gw.mjs 里，端口 8787', tags: ['工程'] }, env)
+  const fact = store.searchNotes('火锅', env, 5, { kind: 'fact' })
+  const event = store.searchNotes('火锅', env, 5, { kind: 'event' })
+  assert.ok(fact.every((h) => store.noteKind(h.note) === 'fact'), 'fact 池混进了 event')
+  assert.ok(event.every((h) => store.noteKind(h.note) === 'event'), 'event 池混进了 fact')
+  assert.ok(event.some((h) => h.note.text.includes('火锅')), 'event 池没命中')
+})
+
+// ── 注入冷却 ──────────────────────────────────────────
+ok('注入冷却：刚注入过的会被降权而不是消失', () => {
+  const a = store.addNote({ text: '冷却测试甲：注入冷却的用例', tags: ['工程'] }, env)
+  const b = store.addNote({ text: '冷却测试乙：注入冷却的另一个用例', tags: ['工程'] }, env)
+  const before = store.searchNotes('注入冷却测试甲', env, 5)
+  const scoreBefore = before.find((h) => h.note.id === a.id)?.score || 0
+  assert.ok(scoreBefore > 0, '基线没命中')
+  store.recordInject([a.id], env)
+  const after = store.searchNotes('注入冷却测试甲', env, 5)
+  const scoreAfter = after.find((h) => h.note.id === a.id)?.score || 0
+  // 冷却只降权（0.35），不会让它彻底搜不到
+  assert.ok(scoreAfter > 0, '冷却后直接搜不到了')
+  assert.ok(scoreAfter < scoreBefore, `冷却没降权：${scoreBefore} → ${scoreAfter}`)
+})
+
+ok('冷却只记「注入」，检索不触发冷却', () => {
+  const c = store.addNote({ text: '冷却测试丙：检索不该触发冷却', tags: ['工程'] }, env)
+  store.searchNotes('冷却测试丙', env, 5)
+  store.recordHits([c.id], env) // 用户主动找，不是系统塞
+  const stats = store.readHits(env)
+  assert.equal(stats[c.id].c, 1, '检索次数没记上')
+  // recordHits 只更新 c/t，不该写注入专用的 i/it —— 否则手查一次就被自己冷却掉
+  assert.equal(stats[c.id].it, undefined, 'recordHits 误写了注入时间')
+  assert.equal(stats[c.id].i, undefined, 'recordHits 误写了注入次数')
 })
 
 fs.rmSync(tmp, { recursive: true, force: true })
