@@ -188,7 +188,21 @@ export function installPanel(ctx) {
     // ── 只有一个面板：列表 / 详情 / 设置 三种状态 ──────────────
     // ── 记忆本：一个面板，列表 / 详情两种状态 ──────────────────
     ctx.dshGo.panel('memo', {
-      view: () => rootView(),
+      view: () => {
+        try {
+          return rootView()
+        } catch (error) {
+          return {
+            v: 2,
+            type: 'stack',
+            title: '记忆本',
+            children: [
+              { type: 'callout', text: `这一页画不出来：${String(error?.message || error).slice(0, 80)}`, tone: 'bad' },
+              { type: 'actions', items: [{ label: '回目录', action: 'exit' }] },
+            ],
+          }
+        }
+      },
       data: (scope, emit) => {
         emit({ ...readConfig(), newTag: '' })
         return () => {}
@@ -480,20 +494,23 @@ function graphView() {
         `<circle cx="${p.x.toFixed(0)}" cy="${p.y.toFixed(0)}" r="16" fill="#2b3550" stroke="#7aa2f7"/><text x="${p.x.toFixed(0)}" y="${(p.y + 4).toFixed(0)}" font-size="9" fill="#dfe3ea" text-anchor="middle">${label(p.id)}</text>`,
     )
     .join('')
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320"><rect width="320" height="320" fill="#12151c"/>${lines}${dots}</svg>`
-  const b64 = Buffer.from(svg, 'utf8').toString('base64')
-  const src = `data:image/svg+xml;base64,${b64}`
   const rows = edges
     .filter((e) => byId.has(e.src) && byId.has(e.dst))
-    .slice(0, 12)
-    .map((e) => [String(byId.get(e.src).text).slice(0, 10), e.rel, String(byId.get(e.dst).text).slice(0, 10)])
+    .slice(0, 20)
+    .map((e) => [String(byId.get(e.src).text).slice(0, 12), e.rel, String(byId.get(e.dst).text).slice(0, 12)])
 
   return {
     v: 2,
     type: 'stack',
     children: [
       { type: 'text', text: `${nodes.length} 个节点 · ${edges.length} 条边（静态图，交互看下表）`, tone: 'muted' },
-      b64.length < 80000 ? { type: 'image', src, aspect: 1 } : { type: 'callout', text: '图画不下了：边太多，先看下面的表。', tone: 'warn' },
+      {
+        type: 'list',
+        items: nodes.slice(0, 8).map((id) => ({
+          title: String(byId.get(id).text).slice(0, 28),
+          subtitle: `${edges.filter((e) => e.src === id || e.dst === id).length} 条关系`,
+        })),
+      },
       rows.length ? { type: 'table', columns: ['起点', '关系', '终点'], rows } : { type: 'emptyState', title: '没有可显示的关系' },
     ],
   }
