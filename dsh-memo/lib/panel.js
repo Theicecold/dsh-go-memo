@@ -363,7 +363,7 @@ export function installPanel(ctx) {
 /** 顶部三个页签：目录 / 图谱 / 设置。 */
 function tabBar() {
   const mk = (id, label) => ({ label: ui.tab === id ? `· ${label}` : label, action: { id: 'set-tab', args: { tab: id } } })
-  return { type: 'actions', items: [mk('tree', '目录'), mk('graph', '图谱'), mk('settings', '设置')] }
+  return { type: 'actions', items: [mk('tree', '目录'), mk('graph', '图谱')] }
 }
 
 function rootView() {
@@ -384,7 +384,7 @@ function rootView() {
     }
   }
   if (ui.openId) return detailView()
-  const body = ui.tab === 'graph' ? graphView() : ui.tab === 'settings' ? settingsView() : treeView()
+  const body = ui.tab === 'graph' ? graphView() : treeView()
   return { v: 2, type: 'stack', title: '记忆本', children: [tabBar(), body] }
 }
 
