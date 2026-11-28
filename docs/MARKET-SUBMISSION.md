@@ -1,7 +1,7 @@
 # 上架材料与发布清单（dsh-go 插件市场）
 
 > 给 dsh-go 的「适配 DSH Go」区提交用的材料，以及自己发 npm 的步骤。
-> 写于 2026-11-29。名字定为 **`@theicecold/dsh-memo`**（npm 上 `dsh-memo` / `dsh-memory` 都已被别人占用）。
+> 写于 2026-11-29。名字定为 **`@zyllovelys/dsh-memo`**（npm 上 `dsh-memo` / `dsh-memory` 都已被别人占用）。
 
 ---
 
@@ -22,13 +22,13 @@
 cd "/sdcard/DSH工作区/插件"
 
 # ① 包名
-#    dsh-memo/package.json       name: "@theicecold/dsh-memo"，并删掉 "private": true
+#    dsh-memo/package.json       name: "@zyllovelys/dsh-memo"，并删掉 "private": true
 # ② 插件树条目
-#    dsh-memo/cordis.patch.yml   insert 里的 name: "@theicecold/dsh-memo"（id 保持 dsh-memo）
+#    dsh-memo/cordis.patch.yml   insert 里的 name: "@zyllovelys/dsh-memo"（id 保持 dsh-memo）
 # ③ 本机 profile（否则下次重启内核插件加载不到）
 cp /root/.dsh/profiles/web/package.json /tmp/profile-package.json.bak
-#    dependencies 里的键 "dsh-memo" → "@theicecold/dsh-memo"
-#    dsh.profile.bundles 数组里的 "dsh-memo" → "@theicecold/dsh-memo"
+#    dependencies 里的键 "dsh-memo" → "@zyllovelys/dsh-memo"
+#    dsh.profile.bundles 数组里的 "dsh-memo" → "@zyllovelys/dsh-memo"
 
 dsh plugin --profile web add "/sdcard/DSH工作区/插件/dsh-memo"
 ls -la /root/.dsh/profiles/web/node_modules/@theicecold/   # 应看到 dsh-memo -> 工作区
@@ -63,7 +63,7 @@ cd dsh-memo && npm publish --access public
 
 | 字段 | 值 |
 |---|---|
-| 包名 | `@theicecold/dsh-memo` |
+| 包名 | `@zyllovelys/dsh-memo` |
 | 显示名 | 记忆本 / Memory Book |
 | 分类 | productivity（`dshGo` 里可加分类标签） |
 | 仓库 | https://github.com/Theicecold/dsh-memo |
@@ -117,7 +117,7 @@ cd dsh-memo && npm publish --access public
 
 ## 3. 提交给厂商时怎么说
 
-> 「记忆本（@theicecold/dsh-memo）是为 dsh-go 写的本地记忆插件，MIT，无 npm 依赖，默认不联网。
+> 「记忆本（@zyllovelys/dsh-memo）是为 dsh-go 写的本地记忆插件，MIT，无 npm 依赖，默认不联网。
 > 用到了 App 的原生面板（`session.tab` / `chat.panel` / `features` 三处）和消息菜单，最低 App 版本 0.2.0。
 > 仓库 README 里有安装与降级说明；语义检索是可选项，不装 `onnxruntime` 也能用。
 > 想要的信息（风险能力、截图、双语介绍）都在 docs/MARKET-SUBMISSION.md。」
