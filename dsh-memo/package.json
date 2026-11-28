@@ -1,6 +1,6 @@
 {
-  "name": "@zyllovelys/dsh-memo",
-  "version": "1.0.0",
+  "name": "dsh-go-memo",
+  "version": "0.10.0",
   "type": "module",
   "description": "记忆本：长期记忆（工具 + 每轮注入 + 主题/图谱索引 + App 原生面板，一个包全包）",
   "main": "lib/index.js",
@@ -59,8 +59,7 @@
     "dsh": ">=0.2.0"
   },
   "publishConfig": {
-    "registry": "https://registry.npmjs.org/",
-    "access": "public"
+    "registry": "https://registry.npmjs.org/"
   },
   "license": "MIT",
   "author": "YG <zyllovelys@users.noreply.github.com>",

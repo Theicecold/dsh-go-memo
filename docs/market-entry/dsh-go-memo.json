@@ -1,6 +1,6 @@
 {
-  "name": "@zyllovelys/dsh-memo",
-  "version": "1.0.0",
+  "name": "dsh-go-memo",
+  "version": "0.10.0",
   "title": {
     "zh": "记忆本",
     "en": "Memory Book"
