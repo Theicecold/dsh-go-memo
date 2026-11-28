@@ -6,6 +6,8 @@
   "main": "lib/index.js",
   "files": [
     "lib",
+    "py",
+    "scripts",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -16,6 +18,7 @@
   },
   "dshGo": {
     "v": 1,
+    "minApp": "0.2.0",
     "title": {
       "zh": "记忆本",
       "en": "Memory"
