@@ -77,7 +77,7 @@ $DSH_HOME/memo/embeddings.bin   向量缓存，删了 30 秒重建
 $DSH_HOME/memo/backups/         自动快照，保留最近 10 份
 ```
 
-备份：面板 → 整理 → 导出（或 `node scripts/backup-export.mjs`，带 sha256 校验，可回灌）。
+备份：面板 → 整理 → 导出（或 `node node_modules/dsh-go-memo/scripts/backup-export.mjs`，带 sha256 校验，可回灌）。
 
 ## 注意这几件事
 

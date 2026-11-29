@@ -11,7 +11,11 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const targets = ['package.json', 'dsh-go-memo/package.json', 'local-memo/package.json']
+// local-memo 是早年的目录名，2026-11 已经并进 dsh-go-memo 并删掉了。
+// 路径写死会让「目录不存在」变成发版中断（ENOENT），所以按存在性过滤。
+const targets = ['package.json', 'dsh-go-memo/package.json', 'local-memo/package.json'].filter((f) =>
+  fs.existsSync(path.join(root, f)),
+)
 
 function readVersion() {
   return JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version

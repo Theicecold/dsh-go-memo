@@ -155,8 +155,15 @@ function rememberSignal(text) {
  */
 const SEMANTIC_DEADLINE_MS = 1200
 
-/** 池路由的截止时间。只多编一次查询（~20ms），给 600ms 已经很宽。 */
-const ROUTE_DEADLINE_MS = 600
+/**
+ * 池路由的截止时间。
+ *
+ * 原来给 600ms，比召回那档（1200ms）还紧，但它俩冷启动时要等同一个 sidecar
+ * （首次加载模型 + 编码 query）。实测就出现了「路由超时先失败、召回成功」的组合——
+ * 于是兜底到关键词正则，正好是这套路由想替代的那个最不可靠的东西。
+ * 现在和召回同档；热起来之后实测 38ms，正常根本碰不到。
+ */
+const ROUTE_DEADLINE_MS = 1200
 
 /** 直接相关 vs 可能相关的分界。低于 0.5 的 semantic.mjs 已经过滤掉了。 */
 const DIRECT_COS = 0.62
@@ -164,7 +171,7 @@ const DIRECT_COS = 0.62
 const EVENT_CUES = /她|老婆|宝宝|家里|家人|妈妈|爸爸|生日|见面|吵架|吃饭|学校|数学|睡|梦|哭|礼物|纪念日|回我|想我/
 
 /** 命中多条时的一屏摘要：主题分布 + 前两条一行 + 展开提示（硬上限 ~260 字）。 */
-function digestOf(hits, env) {
+function digestOf(hits, env, budget = 260) {
   let cats = ''
   try {
     cats = catalog(env)
@@ -179,7 +186,11 @@ function digestOf(hits, env) {
     .map((h) => `- ${String(h.note.text || '').replace(/\s+/g, ' ').slice(0, 56)}`)
     .join('\n')
   const head = cats ? `【记忆本 · 命中 ${hits.length} 条｜主题：${cats}】` : `【记忆本 · 命中 ${hits.length} 条】`
-  return `${head}\n${top}\n（要看全：memo_topic；要原文：memo_get）`
+  // 摘要也要服从 injectBudget：这里以前写死 ~260 字，用户调「每轮注入字数」
+  // 只在命中 ≤2 条时生效，命中多反而绕过上限。
+  const body = `${head}\n${top}\n（要看全：memo_topic；要原文：memo_get）`
+  const cap = Math.max(120, Number(budget) || 260)
+  return body.length > cap ? body.slice(0, cap) : body
 }
 
 /**
@@ -222,12 +233,15 @@ function renderLayered(hits, budget) {
   // 有事件时间就显示「事件 26-03」，没有才显示「记录 26-11」。
   // 为什么：蒸馏之后所有条目的 ts 都是重写那天，全显示「26-11记」等于没标——
   // 用户需要知道的是「这条讲的是哪时候的事」，那才是过时与否的判断依据。
-  const stampOf = (note) => {
+  // 月份单独算一次：弱相关那行要用同一份「26-11」，
+  // 原来的写法是 stampOf(...).slice(-6, -3) —— 从「〔id｜事件 26-11〕」尾部反着切，
+  // 切出来是「26-」，月份永远显示不全。
+  const monthOf = (note) => {
     const t = Number(note.eTs) || Number(note.ts) || Date.now()
     const d = new Date(t)
-    const ym = `${String(d.getFullYear()).slice(2)}-${String(d.getMonth() + 1).padStart(2, '0')}`
-    return `〔${note.id}｜${note.eTs ? '事件' : '记录'} ${ym}〕`
+    return `${String(d.getFullYear()).slice(2)}-${String(d.getMonth() + 1).padStart(2, '0')}`
   }
+  const stampOf = (note) => `〔${note.id}｜${note.eTs ? '事件' : '记录'} ${monthOf(note)}〕`
 
   const lines = []
   if (strong.length) {
@@ -260,7 +274,7 @@ function renderLayered(hits, budget) {
   if (weak.length) {
     lines.push('可能相关（要原文：memo_get 跟 id）：')
     for (const h of weak.slice(0, strong.length ? 2 : 3)) {
-      lines.push(`- ${flat(h.note.text).slice(0, 22)}…〔${h.note.id}｜${stampOf(h.note).slice(-6, -3)}〕`)
+      lines.push(`- ${flat(h.note.text).slice(0, 22)}…〔${h.note.id}｜${monthOf(h.note)}〕`)
     }
   }
   return lines.join('\n').slice(0, budget)
@@ -294,8 +308,24 @@ export function apply(ctx, liveConfig = {}) {
   // 本轮状态：用户说了什么、这一轮注入过没有。
   // 「一轮只注入一次」而不是每个 assemble step 都推 —— 宿主每步都会重新组装，
   // 每步都推会把同一段记忆在上下文里叠好几份，token 白翻倍。
-  let state = { sid: '', prompt: '', injected: true, turns: 0, nudgedAt: 0 }
-  const currentSession = () => state.sid
+  // 每个会话一份状态：多开对话时 A 的 prompt 不能被 B 拿去检索。
+  // 原来这里是单个 state 对象，两个会话并行就互相覆盖——B 回答前注入的是 A 的问题命中的记忆，
+  // 轮数也是混着数的（archiveEvery 因此永远对不准）。
+  const states = new Map()
+  const MAX_SESSIONS = 8
+  let lastSid = ''
+  const stateOf = (sid) => {
+    const key = sid || '__default'
+    let s = states.get(key)
+    if (!s) {
+      s = { sid: key, prompt: '', injected: true, turns: 0, nudgedAt: 0, extractHint: null }
+      states.set(key, s)
+      // 手机长跑会攒下几十个会话；状态对象很小，但没有理由让它无限长
+      if (states.size > MAX_SESSIONS) states.delete(states.keys().next().value)
+    }
+    return s
+  }
+  const currentSession = () => lastSid
 
   if (getConfig().enabled !== false) {
     try {
@@ -332,15 +362,28 @@ export function apply(ctx, liveConfig = {}) {
       // 语义完全够用，而且天然带了一轮的间隔（避免每轮都调模型）。
       //
       // fire-and-forget：绝不 await。提取慢（要调模型）也不能拖慢对话。
-      const prev = String(state.prompt || '')
+      // 会话 id：优先用事件里的，拿不到就沿用上一次的（宿主各版本字段不一）。
+      const sid = sessionIdOf(session) || lastSid || '__default'
+      lastSid = sid
+      const st = stateOf(sid)
+
+      const prev = String(st.prompt || '')
       const cfg = getConfig()
       if (prev && prev !== text && cfg.extract !== 'off') {
-        maybeExtract({ prompt: prev, turn: state.turns, env, cfg, logger: (m) => ctx.logger?.info?.(`dsh-memo: ${m}`) }).catch(
-          () => {},
-        )
+        maybeExtract({ prompt: prev, turn: st.turns, env, cfg, logger: (m) => ctx.logger?.info?.(`dsh-memo: ${m}`) })
+          .then((r) => {
+            // extract='host' 不调任何模型：extractor 只回一句「这一轮值得看一眼」的信号，
+            // 判断权交回给宿主模型。以前这里把返回值直接扔掉，于是面板上写着
+            // 「宿主模型（零成本）已开启」，实际一个字节都不会发生。
+            // 现在把信号存在该会话自己的状态里，下一轮组装上下文时提一句。
+            if (r?.stage === 'host') st.extractHint = { why: r.why, at: Date.now() }
+          })
+          .catch(() => {})
       }
 
-      state = { ...state, sid: sessionIdOf(session) || state.sid, prompt: text, injected: false, turns: state.turns + 1 }
+      st.prompt = text
+      st.injected = false
+      st.turns += 1
     } catch (error) {
       warn(`读取用户消息失败（不影响本轮对话）：${error?.message || error}`)
     }
@@ -352,19 +395,26 @@ export function apply(ctx, liveConfig = {}) {
       const cfg = getConfig()
       if (cfg.enabled === false) return next()
 
+      // 找这一轮对应的会话状态：宿主给的 id 优先，拿不到才回落到「最近一次开口的会话」。
+      // 关键是不能在这里新建空桶——宿主各版本 session 字段不一致时，
+      // 新桶的 injected 初值是 true，会导致这一轮永远不注入。
+      const hostSid = sessionIdOf(host?.agent?.session) || ''
+      const st = states.get(hostSid) || stateOf(lastSid || hostSid || '__default')
+      if (hostSid) lastSid = hostSid
+
       // 归档提醒：每 N 轮用户消息提醒一次「该归档了吗」。
       // 为什么需要它：写入只有我主动调 memo_remember 这一条路，
       // 长对话里最容易被漏掉的恰恰是「环境事实」「口径」这类不显眼的内容。
       // 归档提醒有两条触发路径：
       //   ① 信号触发（主力）：用户这轮说了「记住/改成/以后都/就这么」这类话
       //   ② 定时兜底：每 archiveEvery 轮提醒一次，防漏
-      const signalWhy = rememberSignal(state.prompt)
+      const signalWhy = rememberSignal(st.prompt)
       const dueNudge =
         cfg.archiveEvery > 0 &&
-        state.turns > 0 &&
-        state.turns % cfg.archiveEvery === 0 &&
-        state.nudgedAt !== state.turns
-      if ((signalWhy || dueNudge) && Array.isArray(assembly?.contexts) && state.nudgedAt !== state.turns) {
+        st.turns > 0 &&
+        st.turns % cfg.archiveEvery === 0 &&
+        st.nudgedAt !== st.turns
+      if ((signalWhy || dueNudge) && Array.isArray(assembly?.contexts) && st.nudgedAt !== st.turns) {
         const head = signalWhy ? `这轮看起来${signalWhy}` : '该检查一下归档了'
         assembly.contexts.push({
           name: 'dsh-memo:nudge',
@@ -372,16 +422,30 @@ export function apply(ctx, liveConfig = {}) {
             `（记忆本：${head}。如果确实有值得长期记住的事实、口径或踩坑，用 memo_remember 记一条；` +
             `已经记过的不重复记。要求：一条一个事实、别摘录原话、写清楚是谁。没有就忽略这句。）`,
         })
-        state.nudgedAt = state.turns
-        ctx.logger?.info?.(`dsh-memo: 第 ${state.turns} 轮，发归档提醒（${signalWhy || '定时'}）`)
+        st.nudgedAt = st.turns
+        ctx.logger?.info?.(`dsh-memo: 第 ${st.turns} 轮，发归档提醒（${signalWhy || '定时'}）`)
+      }
+
+      // 自动提取（host 模式）攒下的信号：上一轮的规则层 + 语义层都判过「值得看一眼」，
+      // 但没有模型替我拍板。这里把判断权交回来 —— 零 API 成本，也不占注入字数上限。
+      // 消费一次就清掉：不常驻、不重复提醒。
+      if (st.extractHint && Array.isArray(assembly?.contexts)) {
+        const hint = st.extractHint
+        st.extractHint = null
+        assembly.contexts.push({
+          name: 'dsh-memo:extract-host',
+          text:
+            `（记忆本：上一轮那句可能值得长期记住（${hint.why}）。` +
+            `如果里面确实有能长期引用的事实、口径或踩坑，用 memo_remember 记一条；` +
+            `只是闲聊、一次性操作或已经记过，就忽略这句。）`,
+        })
       }
 
       if (cfg.autoInject === false) return next()
-      if (state.injected) return next()
-      if (!state.sid) state.sid = sessionIdOf(host?.agent?.session) || state.sid
-      const prompt = String(state.prompt || '')
+      if (st.injected) return next()
+      const prompt = String(st.prompt || '')
       if (prompt.length < cfg.minQueryChars) {
-        state.injected = true
+        st.injected = true
         return next()
       }
       // 第一步：判断这一轮问的是工程还是生活。
@@ -433,7 +497,7 @@ export function apply(ctx, liveConfig = {}) {
         hits = [...mainHits, ...sideHits].slice(0, cfg.recallLimit)
       }
       const all = hits
-      state.injected = true
+      st.injected = true
       if (hits.length === 0) return next()
       // 渐进式披露：命中的少就直接给原文；命中的多就先给「主题目录 + 前两条」，
       // 让我按需展开（memo_topic / memo_get），避免每轮塞满同主题的重复条目。
@@ -446,7 +510,11 @@ export function apply(ctx, liveConfig = {}) {
       // 结果是把一堆弱相关的塞进来，真正该展开的反而被压成摘要。
       // 现在分三档：direct（直接给原文）→ maybe（只给标题 + id，要细节自己 memo_get）→ 不注入。
       const body =
-        via === 'semantic' ? renderLayered(hits, cfg.injectBudget) : hits.length >= 3 ? digestOf(hits, env) : renderHits(hits, cfg.injectBudget)
+        via === 'semantic'
+          ? renderLayered(hits, cfg.injectBudget)
+          : hits.length >= 3
+            ? digestOf(hits, env, cfg.injectBudget)
+            : renderHits(hits, cfg.injectBudget)
       if (!body) return next()
       // 宿主版本不同，assembly 的形状也可能不同：拿不到 contexts 就安静放弃，别把整轮对话搞挂
       if (!Array.isArray(assembly?.contexts)) {
@@ -467,7 +535,22 @@ export function apply(ctx, liveConfig = {}) {
     // Cordis 的 ctx 是受控代理：没 inject(['dshGo']) 就读 ctx.dshGo 会抛
     // "cannot get property dshGo without inject"（日志里抓到过 50 次）。
     if (typeof ctx.inject === 'function') {
-      ctx.inject(['dshGo'], (scoped) => installPanel(scoped))
+      ctx.inject(['dshGo'], (scoped) => {
+        const stop = installPanel(scoped)
+        // 面板的保活定时器必须跟着这个 fiber 走。不挂 dispose 的话，
+        // 插件每次重载都会多留一个 5 秒空转的 timer（旧的那个还在检查已经死掉的句柄）。
+        try {
+          scoped.on?.('dispose', () => {
+            try {
+              stop?.()
+            } catch {
+              /* 清理失败不影响别的东西 */
+            }
+          })
+        } catch {
+          /* 老版本 ctx 没有 on：定时器 unref 过，至少不阻碍退出 */
+        }
+      })
     }
   } catch (error) {
     warn(`原生面板安装失败（不影响工具与注入）：${error?.message || error}`)

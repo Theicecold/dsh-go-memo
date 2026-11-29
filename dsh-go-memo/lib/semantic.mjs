@@ -15,7 +15,7 @@
 // 用二进制而不是 JSON：415 条 850KB，塞进 JSON 要 base64 膨胀 33%。
 import fs from 'node:fs'
 import path from 'node:path'
-import { memoRoot, readNotes, noteIndexText, noteKind } from './store.js'
+import { memoRoot, readNotes, noteIndexText, noteKind, noteTime } from './store.js'
 import { eventDate } from './cards.mjs'
 import { embedReady, embedTexts, cosineTopK } from './embed.mjs'
 
@@ -127,7 +127,7 @@ export async function recallSemantic(query, env = process.env, limit = 4, option
     (n) =>
       !n.deleted &&
       !n.supersededBy &&
-      (!cutoff || Number(n.ts || 0) >= cutoff) &&
+      (!cutoff || noteTime(n) >= cutoff) &&
       (!wantKind || noteKind(n) === wantKind),
   )
   if (notes.length === 0) return []

@@ -184,12 +184,21 @@ function candFile(env) {
 }
 
 export function readCandidates(env = process.env) {
+  // 逐行解析：一行坏掉不该让整份候选列表消失。
+  // 原来整段 .map(JSON.parse) 包在一个 try 里，坏一个字就返回 []——
+  // 面板看起来像「候选全没了」，而实际上只有那一行坏了。
   try {
-    return fs
-      .readFileSync(candFile(env), 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l))
+    const out = []
+    for (const line of fs.readFileSync(candFile(env), 'utf8').split('\n')) {
+      const s = line.trim()
+      if (!s) continue
+      try {
+        out.push(JSON.parse(s))
+      } catch {
+        /* 坏行跳过，其余照常 */
+      }
+    }
+    return out
   } catch {
     return []
   }
@@ -310,8 +319,19 @@ export function acceptCandidate(id, env = process.env) {
       setCandidateState(id, 'accepted', env)
       return r
     }
+    // 分池必须看 tags：原来只传 { text }，noteKind 永远返回 fact，
+    // 于是带来源标签（微信 / 某人的昵称）的生活流水被提取进来后，会当成工程口径每轮参与注入。
+    // 注意不要把 evidence 传进 noteKind——noteKind 里 evidence 是「算 event」的判据，
+    // 而这里的 evidence 只是出处标注，传进去会让所有候选都变 event。
+    const tags = c.tags || []
     const n = addNote(
-      { text: c.text, tags: c.tags || [], aliases: c.aliases || [], kind: noteKind({ text: c.text }), evidence: '自动提取' },
+      {
+        text: c.text,
+        tags,
+        aliases: c.aliases || [],
+        kind: noteKind({ text: c.text, tags }),
+        evidence: '自动提取',
+      },
       env,
     )
     setCandidateState(id, 'accepted', env)

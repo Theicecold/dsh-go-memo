@@ -1,6 +1,6 @@
 {
   "name": "dsh-go-memo",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "description": "记忆本：长期记忆（工具 + 每轮注入 + 主题/图谱索引 + App 原生面板，一个包全包）",
   "main": "lib/index.js",

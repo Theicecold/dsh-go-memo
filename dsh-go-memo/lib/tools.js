@@ -549,13 +549,41 @@ export function registerTools(tools, deps) {
         disk = '?'
       }
 
+      // ⑤ 历史遗留文件：改名/重构留下的，代码已经不再引用它们。
+      // 只报告不删——数据目录里放的是用户的东西，删不删该由人决定。
+      // 不进 issues：功能完全正常，扫出个 ⚠️ 只会让人以为记忆本坏了。
+      let legacyLine = ''
+      try {
+        const dir = memoRoot(env)
+        const LEGACY = [
+          [/^graph\.png$/, '图谱 PNG'],
+          [/^events-.+\.jsonl$/, '旧事件导出'],
+          [/^STATE\.md$/, '旧状态文件'],
+          [/^notes\.jsonl\.bak/, '手工备份'],
+          [/^config\.json\.bak/, '旧配置副本'],
+        ]
+        let bytes = 0
+        let count = 0
+        for (const f of fs.readdirSync(dir)) {
+          if (!LEGACY.some(([re]) => re.test(f))) continue
+          try {
+            const st = fs.statSync(path.join(dir, f))
+            if (!st.isFile()) continue
+            bytes += st.size
+            count += 1
+          } catch {
+            /* 刚被删掉 */
+          }
+        }
+        if (count) legacyLine = `\n  历史遗留 ${count} 个文件 · ${Math.max(1, Math.round(bytes / 1024))} KB（可手动删，不影响功能）`
+      } catch {
+        /* 扫不了就算了，这一项不影响体检结论 */
+      }
+
       // 语义检索可以是「被用户关掉」而不是「没装」，这两种状态要说清楚——
       // 前者是省资源的选择，后者是功能没装好。
       const cfg = deps.config?.() || {}
       const semOff = cfg.semantic === 'off'
-      if (!semOff && sem.ready && sem.cached !== live.length) {
-        /* 已在上面记过 */
-      }
 
       const ok = issues.length === 0
       return {
@@ -575,7 +603,7 @@ export function registerTools(tools, deps) {
           `  事件卡 ${cards ? `${cards.length} 张` : '未生成'}\n` +
           `  备份 ${bk.count} 份${bk.latest ? `，最近 ${new Date(bk.latest.t).toISOString().slice(0, 16).replace('T', ' ')}` : ''}\n` +
           `  报错 ${errLine}\n` +
-          `  数据目录 ${disk}\n` +
+          `  数据目录 ${disk}${legacyLine}\n` +
           (issues.length ? `\n需要处理：\n${issues.map((x) => `  · ${x}`).join('\n')}` : '\n没有发现问题。'),
       }
     },
@@ -657,16 +685,19 @@ export function registerTools(tools, deps) {
     output: OUT,
     async execute(args) {
       try {
-        const { exportBackup } = await import('../../scripts/backup-export.mjs')
+        // 从包内的 scripts/ 加载，不能写 ../../scripts/：
+        // 仓库布局下它指向仓库根，npm 安装下会解析到 node_modules/scripts/（不存在），
+        // 于是「从 npm 装」的用户一点导出就失败。这里是唯一必须跟着包走的地方。
+        const { exportBackup } = await import('../scripts/backup-export.mjs')
         const out =
           String(args?.path || '').trim() ||
-          path.join(exportDir(args?.env || env), `memo-backup-${new Date().toISOString().slice(0, 10)}.json`)
+          path.join(exportDir(env), `memo-backup-${new Date().toISOString().slice(0, 10)}.json`)
         const r = exportBackup(out)
         return {
           path: r.path,
           summary:
             `已导出 ${r.counts.notes} 条记忆 / ${r.counts.edges} 条关系（${(r.bytes / 1024).toFixed(0)} KB）\n` +
-            `→ ${r.path}\n恢复用：node scripts/backup-import.mjs <这个文件>`,
+            `→ ${r.path}\n恢复用包内的 scripts/backup-import.mjs（仓库里也可用根目录 scripts/ 的同名壳）`,
         }
       } catch (e) {
         return { error: String(e?.message || e), summary: `导出失败：${e?.message || e}` }

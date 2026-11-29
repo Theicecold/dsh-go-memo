@@ -95,6 +95,20 @@ ${label} 第 ${i} 次失败（网络抖动？），重试…`)
 pushWithRetry(['push', 'origin', 'HEAD'], '推送代码')
 pushWithRetry(['push', '--tags'], '推送标签')
 
+/** 从 CHANGELOG 里抠出某一版的段落（到下一个二级标题为止）。 */
+function sectionOf(version) {
+  try {
+    const text = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
+    const start = text.indexOf(`## v${version}`)
+    if (start < 0) return ''
+    const rest = text.slice(start)
+    const next = rest.indexOf('\n## ', 1)
+    return (next < 0 ? rest : rest.slice(0, next)).trim()
+  } catch {
+    return ''
+  }
+}
+
 // 3) 只有 minor / major 才发 Release；patch 只留 tag 与 CHANGELOG。
 //    理由：Releases 页是"版本"的门面，补丁级修复混进去就成了噪音。
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
@@ -102,6 +116,16 @@ const patchLevel = Number(version.split('.')[2]) > 0
 if (patchLevel) {
   console.log(`\nv${version} 是补丁级：已打 tag、写入 CHANGELOG，未在 Releases 页发布（只留 minor/major 当版本）。`)
 } else {
-  run('gh', ['release', 'create', `v${version}`, '--title', `v${version}${summary ? ` ${summary}` : ''}`, '--generate-notes', '--verify-tag'])
+  // Release 正文取 CHANGELOG 里这一版的段落：--generate-notes 只会列 commit 标题，
+  // 而「修了什么、为什么修」写在 CHANGELOG 才是给人看的版本记录。
+  const notes = sectionOf(version)
+  const title = `v${version}${summary ? ` ${summary}` : ''}`
+  if (notes) {
+    const notesFile = path.join(root, '.git', 'release-notes.md') // 放 .git 里，不会被 git add 捡走
+    fs.writeFileSync(notesFile, `${notes}\n`)
+    run('gh', ['release', 'create', `v${version}`, '--title', title, '--notes-file', notesFile, '--verify-tag'])
+  } else {
+    run('gh', ['release', 'create', `v${version}`, '--title', title, '--generate-notes', '--verify-tag'])
+  }
   console.log(`\n已发布 v${version}：https://github.com/Theicecold/dsh-memo/releases/tag/v${version}`)
 }

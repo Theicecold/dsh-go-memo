@@ -99,15 +99,8 @@ function openDb(env) {
 }
 
 function stamp(env) {
-  const stat = (p) => {
-    try {
-      const s = fs.statSync(p)
-      return `${s.size}:${Math.floor(s.mtimeMs)}`
-    } catch {
-      return '0:0'
-    }
-  }
-  return `${stamp0(memoFile('notes.jsonl', env))}|${stat(edgesPath(env))}`
+  // 两个真源文件的大小 + mtime：任一变了就重建。stamp0 定义在下面（函数声明会提升）。
+  return `${stamp0(memoFile('notes.jsonl', env))}|${stamp0(edgesPath(env))}`
 }
 function stamp0(p) {
   try {

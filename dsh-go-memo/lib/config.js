@@ -47,7 +47,10 @@ const BOUNDS = {
   extractMinChars: [4, 500],
   recallLimit: [1, 10],
   injectBudget: [120, 2000],
-  minScore: 1,
+  // minScore 原来写成一个裸数字 1，clampNumber 里 `const [lo, hi] = BOUNDS[key]`
+  // 会解构失败抛 TypeError；而且 loadConfig 里它又被硬编码成 1，
+  // 于是「注入门槛」这个设置项从头到尾没生效过（面板能改、存不进文件、读出来还是 1）。
+  minScore: [0, 20],
   minQueryChars: [1, 50],
   expireDays: [0, 3650],
   archiveEvery: [0, 100],
@@ -81,8 +84,8 @@ export function loadConfig(yamlConfig, env) {
     autoInject: merged.autoInject !== false,
     recallLimit: clampNumber('recallLimit', merged.recallLimit, DEFAULTS.recallLimit),
     injectBudget: clampNumber('injectBudget', merged.injectBudget, DEFAULTS.injectBudget),
-    minScore: 1,
-  minQueryChars: clampNumber('minQueryChars', merged.minQueryChars, DEFAULTS.minQueryChars),
+    minScore: clampNumber('minScore', merged.minScore, DEFAULTS.minScore),
+    minQueryChars: clampNumber('minQueryChars', merged.minQueryChars, DEFAULTS.minQueryChars),
     expireDays: clampNumber('expireDays', merged.expireDays, DEFAULTS.expireDays),
     archiveEvery: clampNumber('archiveEvery', merged.archiveEvery, DEFAULTS.archiveEvery),
     // 语义检索开关。关掉只省运行时内存，不省磁盘（onnxruntime 该装还是装了）。
@@ -105,7 +108,7 @@ export function saveConfigFile(patch, env) {
   const next = { ...current }
   if ('enabled' in patch) next.enabled = patch.enabled !== false
   if ('autoInject' in patch) next.autoInject = patch.autoInject !== false
-  for (const key of ['recallLimit', 'injectBudget', 'minQueryChars', 'expireDays', 'extractEvery', 'extractMinChars']) {
+  for (const key of ['recallLimit', 'injectBudget', 'minScore', 'minQueryChars', 'expireDays', 'extractEvery', 'extractMinChars']) {
     if (key in patch) next[key] = clampNumber(key, patch[key], DEFAULTS[key])
   }
   // 枚举字段：只接受白名单

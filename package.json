@@ -1,10 +1,10 @@
 {
   "name": "dsh-go-memo-workspace",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "记忆本：dsh-go-memo（内核 + App 原生面板，一个包全包）",
   "scripts": {
-    "test": "node test/smoke.mjs && node test/graph.mjs && node test/integrity.mjs && node dsh-go-memo/test/contradictions.mjs",
+    "test": "node test/smoke.mjs && node test/graph.mjs && node test/integrity.mjs && node test/panel.mjs && node test/extractor.mjs && node test/apply.mjs && node dsh-go-memo/test/contradictions.mjs",
     "test:smoke": "node test/smoke.mjs",
     "test:graph": "node test/graph.mjs",
     "mine": "node scripts/mine-sessions.mjs",
@@ -15,7 +15,10 @@
     "ingest:chat": "node scripts/ingest-chat.mjs",
     "test:integrity": "node test/integrity.mjs",
     "test:contradictions": "node dsh-go-memo/test/contradictions.mjs",
-    "test:cards": "node dsh-go-memo/test/cards-eval.mjs"
+    "test:cards": "node dsh-go-memo/test/cards-eval.mjs",
+    "test:panel": "node test/panel.mjs",
+    "test:extractor": "node test/extractor.mjs",
+    "test:apply": "node test/apply.mjs"
   },
   "engines": {
     "dsh": ">=0.2.0"

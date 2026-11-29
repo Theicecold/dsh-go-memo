@@ -442,6 +442,70 @@ export function updateNote(id, patch = {}, env) {
 }
 
 /**
+ * 彻底删除一条，不可恢复。面板的「永久删除」必须走这里。
+ *
+ * 为什么不能让面板自己 writeFileSync：这是全库唯一回滚不了的动作，
+ * 而 writeAll 会先备份、拿锁、写 tmp→fsync→rename。面板绕过它，
+ * 就等于「最危险的操作走最脆弱的路」——写一半断电，整个 notes.jsonl 都会被截断。
+ */
+export function purgeNote(id, env) {
+  const apply = () => {
+    // 先单独留一份 'purge' 快照：writeAll 内部那份是分钟级去重的，
+    // 同一分钟里刚有别的写入时它不会重新备份，快照可能停在几十秒前。
+    // 对不可恢复的动作，宁可多写一个文件，也要保证「删之前的那一版」在盘上。
+    backupNotes(env, 'purge')
+    const all = readNotes(env)
+    const at = all.findIndex((n) => n.id === id)
+    if (at < 0) return null
+    const [removed] = all.splice(at, 1)
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return removed
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] purgeNote 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
+ * 给若干条记忆打同一个标签（面板「加分类」/「批量加标签」）。
+ *
+ * 原地改 tags，不写新版本：分类不是事实变更，走 updateNote 会凭空多出一条历史版本，
+ * 用户下次看到「已被取代」会以为内容改了。返回值里的 count 是「实际命中的条数」，
+ * 已经带这个标签的也算 —— 确认页上说 N 条，回来就必须是 N 条。
+ */
+export function addTags(ids, tag, env) {
+  const want = String(tag || '').trim().slice(0, 12)
+  if (!want) return null
+  const set = new Set(Array.isArray(ids) ? ids.map(String) : [])
+  if (set.size === 0) return null
+  const apply = () => {
+    const all = readNotes(env)
+    let count = 0
+    for (const note of all) {
+      if (!set.has(note.id)) continue
+      const merged = [...new Set([...(note.tags || []), want])]
+      // 标签上限 8：满了就把最后一个挤掉，保证新加的这个词一定进得去
+      note.tags = merged.length > 8 ? [...merged.slice(0, 7), want] : merged
+      count += 1
+    }
+    if (count === 0) return { count: 0 }
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { count }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] addTags 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
  * 整文件重写（回收站/取代/合并都走这里）。
  *
  * 为什么必须带锁：这是唯一会**覆盖**整个 notes.jsonl 的路径。两个进程同时
@@ -586,7 +650,7 @@ export function searchNotes(query, env, limit = 4, options = {}) {
     (n) =>
       !n.deleted &&
       !n.supersededBy &&
-      (!cutoff || Number(n.ts || 0) >= cutoff) &&
+      (!cutoff || noteTime(n) >= cutoff) &&
       (!wantKind || noteKind(n) === wantKind),
   )
   const docs = notes.map((n) => ({ n, t: tokens(noteIndexText(n)) }))
@@ -631,6 +695,17 @@ export function searchNotes(query, env, limit = 4, options = {}) {
   }
   scored.sort((a, b) => b.score - a.score || b.note.ts - a.note.ts)
   return scored.slice(0, Math.max(1, limit))
+}
+
+/**
+ * 判断「新旧」用的时间：事件发生时间（eTs）优先，没有才用写入时间（ts）。
+ *
+ * 为什么不能用 ts：蒸馏之后所有条目的 ts 都是重写那一天，于是「去年发生的事」
+ * 在淡忘逻辑里永远算新的（expireDays 对它永不生效），而刚导入的一条旧事立刻被淡忘——
+ * 语义正好反了。事件时间是正文里抽出来的，才是「这事什么时候发生」。
+ */
+export function noteTime(note) {
+  return Number(note?.eTs) || Number(note?.ts) || 0
 }
 
 /** 参与检索的文本：正文 + 标签 + 别名。 */

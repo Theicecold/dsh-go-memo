@@ -99,7 +99,7 @@ node scripts/fetch-model.mjs     # 下载 bge-small-zh-v1.5 量化模型，约 2
 ## 三层渐进披露
 
 ```
-L0 主题目录（每轮注入 ~260 字上限）
+L0 主题目录（受 injectBudget 限制，默认 520 字）
  └─ L1 某个主题的分组摘要（按需，~700 字）
       └─ L2 单条原文（按需）
 ```

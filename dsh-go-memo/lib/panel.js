@@ -30,7 +30,7 @@ import { readCandidates, setCandidateState, acceptCandidate, readApiTest, runApi
 // 面板自己手写一份就成了第二套真相，以后两边规则迟早分叉。
 // 搜索历史同理：记与读都走 store，面板只管把它画出来——
 // 搜索词不是记忆，不进 notes.jsonl、不进检索、也不该由面板另存一份。
-import { updateNote, recordSearch, readSearchHistory, clearSearchHistory, exportDir } from './store.js'
+import { addNote, setDeleted, purgeNote, addTags, updateNote, recordSearch, readSearchHistory, clearSearchHistory, exportDir } from './store.js'
 import { loadConfig, saveConfigFile } from './config.js'
 
 const memoDir = () => path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/root', '.dsh'), 'memo')
@@ -58,6 +58,8 @@ const SOURCE_MIN_TOTAL = 4
 const RECENT = 10 // 「记忆」页里最多列几条
 // 一页 12 条：列表短一点，底部那条「记一条 / 换视图」就不用翻太远
 const PAGE = 12
+// 「记一条」的最短长度。面板和工具层各有一处门槛，挪成常量免得以后改一处漏一处。
+const MIN_NOTE_CHARS = 4
 
 // 四个顶层视图：id 决定 action 名（open-see / open-find / open-again / open-tidy）
 // tab 文案的教训：原来是「看 / 找 / 理」三个单字，用户直接说看不懂是哪一页。
@@ -100,6 +102,12 @@ const ui = { tab: 'see', sub: '', src: 'all', query: '', range: 'all', cat: '', 
 /** 判「有没有改」用：忽略空白差异，避免只多打一个空格就生成一条历史版本。 */
 const sameText = (a, b) => String(a || '').replace(/\s+/g, '') === String(b || '').replace(/\s+/g, '')
 
+// 面板只保留「读」的实现（渲染要同步，读全量最快）；所有写操作一律走 store。
+//
+// 2026-11-29 修：原来这里还有一套 writeNotes / addNote / setDeleted / purge 的本地实现，
+// 直接 fs.writeFileSync 覆盖 notes.jsonl —— 不拿锁、不备份、不是原子写。
+// 和引擎并发时是标准 read-modify-write 丢更新（完整性测试的无锁对照组 100 条丢 50 条），
+// 「永久删除」写一半断电还能把整个文件截断。现在写入口只有一个：store.js。
 function readNotes() {
   try {
     return fs
@@ -117,10 +125,6 @@ function readNotes() {
   } catch {
     return []
   }
-}
-
-function writeNotes(list) {
-  fs.writeFileSync(path.join(memoDir(), 'notes.jsonl'), list.map((n) => JSON.stringify(n)).join('\n') + '\n')
 }
 
 function readEdges() {
@@ -150,18 +154,13 @@ function readHits() {
   }
 }
 
-function addNote(text) {
-  const note = { id: `m_${Date.now()}_p`, text: String(text).trim().slice(0, 2000), ts: Date.now(), tags: [], aliases: [] }
-  fs.appendFileSync(path.join(memoDir(), 'notes.jsonl'), JSON.stringify(note) + '\n')
-  return note
-}
-
-function setDeleted(id, deleted) {
-  const list = readNotes()
-  const n = list.find((x) => x.id === id)
-  if (!n) return
-  n.deleted = Boolean(deleted)
-  writeNotes(list)
+/**
+ * 面板写一条：走 store.addNote。
+ * 判重、2000 字截断、原子追加 + fsync、重建 INDEX.md 都在那一层，
+ * 面板只负责把结果翻成人话。
+ */
+function saveNewNote(text) {
+  return addNote({ text }, process.env)
 }
 
 function findNote(id) {
@@ -1915,56 +1914,83 @@ function route() {
 // ── 安装 ────────────────────────────────────────────────
 
 export function installPanel(ctx) {
-  // 注意：不要用 ctx.inject(['dshGo'], cb) —— 那个子 fiber 在桥接换代时会被销毁，
-  // 连带清空注册（dsh-go-purge 的注释里明确写了这一点，手机上实测过）。
-  // 这里用插件自己的 ctx 注册，并定期检查注册是否还活着，掉了立刻补。
+  // 这里的 ctx 是 index.js 通过 ctx.inject(['dshGo'], cb) 拿到的 scoped ctx。
+  //
+  // 为什么必须走 inject：Cordis 的 ctx 是受控代理，没 inject 就访问 ctx.dshGo 会抛
+  // "cannot get property dshGo without inject"（日志里抓到过 50 次）。
+  // 代价：那个子 fiber 在桥接换代时会被销毁，连带这次注册失效 —— 所以下面有保活轮询，
+  // 并且 index.js 会把这里返回的 stop() 挂到 fiber 的 dispose 上，避免定时器泄漏。
+  // 已知边界：真正的桥接换代之后，scoped ctx 本身可能已经不可用，那只能等引擎重载；
+  // 保活覆盖的是「注册句柄丢了但 ctx 还活着」这一类，别指望它治好换代。
   // 清单声明了 message.actions，就必须用 dshGo.on 接这个 id；面板 actions 管不了它
+  const logError = (msg) => {
+    try {
+      fs.appendFileSync(path.join(memoDir(), 'panel-error.log'), `[${new Date().toISOString()}] ${msg}\n`)
+    } catch {}
+  }
+
   const onSave = (scope) => {
     const text = String(scope?.message?.text || scope?.text || '').trim()
-    if (text.length < 4) return { toast: '这条太短了，没记' }
-    addNote(text)
-    return { toast: '已记到记忆本' }
+    if (text.length < MIN_NOTE_CHARS) return { toast: '这条太短了，没记' }
+    const saved = saveNewNote(text)
+    if (!saved) return { toast: '写入失败，稍后再试' }
+    return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已记到记忆本' }
   }
   try {
     ctx.dshGo.on('save-message', onSave)
   } catch (error) {
-    try {
-      fs.appendFileSync(path.join(memoDir(), 'panel-error.log'), `[${new Date().toISOString()}] on(save-message) 失败: ${String(error?.message || error)}\n`)
-    } catch {}
+    logError(`on(save-message) 失败: ${String(error?.message || error)}`)
   }
 
   let handle = null
+  let failures = 0
+  let timer = null
   const def = buildPanel()
   const register = () => {
     try {
       if (handle && typeof handle.isLive === 'function' && handle.isLive()) return
       handle = ctx.dshGo.panel('memo', def)
+      failures = 0
     } catch (error) {
-      try {
-        fs.appendFileSync(path.join(memoDir(), 'panel-error.log'), `[${new Date().toISOString()}] 注册失败: ${String(error?.message || error)}\n`)
-      } catch {}
+      failures += 1
+      // 只在头几次、以及每 10 次记一条：连续失败时每 5 秒刷一行日志，
+      // 会把真正有用的报错淹没，还白占磁盘。
+      if (failures <= 3 || failures % 10 === 0) {
+        logError(`注册失败（第 ${failures} 次）: ${String(error?.message || error)}`)
+      }
+      // 连续失败 20 次（约 100 秒）就停：同一个死 ctx 再试也不会有结果，
+      // 留着定时器只是空转。引擎重载后 apply 会重新装一次。
+      if (failures >= 20 && timer) {
+        clearInterval(timer)
+        timer = null
+      }
     }
   }
   register()
   // 保活：只在注册确实丢了的时候补一次，不每秒硬访问（避免刷日志）
-  const timer = setInterval(() => {
+  timer = setInterval(() => {
     try {
-      if (handle && typeof handle.isLive === 'function' && !handle.isLive()) {
+      if (!handle) return register()
+      if (typeof handle.isLive === 'function' && !handle.isLive()) {
         handle = null
         register()
       }
     } catch {}
   }, 5000)
-  if (typeof timer.unref === 'function') timer.unref()
-  return () => clearInterval(timer)
+  if (typeof timer?.unref === 'function') timer.unref()
+  return () => {
+    if (timer) clearInterval(timer)
+    timer = null
+  }
 }
 
 function buildPanel() {
   const onSave = (scope) => {
     const text = String(scope?.text || scope?.message?.text || '').trim()
-    if (text.length < 4) return { toast: '这条太短了，没记' }
-    addNote(text)
-    return { toast: '已记到记忆本' }
+    if (text.length < MIN_NOTE_CHARS) return { toast: '这条太短了，没记' }
+    const saved = saveNewNote(text)
+    if (!saved) return { toast: '写入失败，稍后再试' }
+    return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已记到记忆本' }
   }
 
   // 换视图 / 打开页面时统一重置「只对上一页有意义」的状态，避免半截的二次确认、
@@ -2159,7 +2185,7 @@ function buildPanel() {
         const text = String(v.editText ?? v.text ?? v.value ?? '').trim()
         const old = findNote(ui.edit || ui.openId)
         if (!old) return { toast: '这条找不到了' }
-        if (text.length < 4) return { toast: '写长一点，至少 4 个字' }
+        if (text.length < MIN_NOTE_CHARS) return { toast: '写长一点，至少 4 个字' }
         // 一字没改就别存：updateNote 会照样写一条新记录，库里白多一份重复版本
         if (sameText(text, old.text)) return { toast: '内容没变，不用改' }
         const result = updateNote(old.id, { text })
@@ -2227,19 +2253,19 @@ function buildPanel() {
       // —— 写入与分类 ——
       'save-note': (scope, event) => {
         const text = String(event?.value?.text ?? event?.value?.value ?? '').trim()
-        if (text.length < 4) return { toast: '写长一点，至少 4 个字' }
-        addNote(text)
+        if (text.length < MIN_NOTE_CHARS) return { toast: '写长一点，至少 4 个字' }
+        const saved = saveNewNote(text)
+        if (!saved) return { toast: '写入失败，稍后再试' }
         Object.assign(ui, { tab: 'see', sub: '', openId: '', confirm: '' })
-        return { toast: '已写入', refresh: true }
+        return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已写入', refresh: true }
       },
       'add-tag': (scope, event) => {
         const tag = String(event?.value?.tag ?? event?.value?.value ?? '').trim().slice(0, 12)
         if (!tag) return { toast: '先写分类名' }
-        const list = readNotes()
-        const n = list.find((x) => x.id === ui.openId)
-        if (!n) return { toast: '这条找不到了' }
-        n.tags = [...new Set([...(n.tags || []), tag])].slice(0, 8)
-        writeNotes(list)
+        if (!ui.openId) return { toast: '这条找不到了' }
+        const r = addTags([ui.openId], tag, process.env)
+        if (!r) return { toast: '写入失败，稍后再试' }
+        if (!r.count) return { toast: '这条找不到了' }
         return { toast: `已归入「${tag}」`, refresh: true }
       },
       // 批量加标签：分两步走。这一步只「准备」，一个字段都不写。
@@ -2259,19 +2285,12 @@ function buildPanel() {
         if (!event?.value?.confirmed) return go({ sub: '' }) // 「先不做」= 回搜索页，什么都不改
         const tag = b.tag
         const ids = new Set(b.ids)
-        const list = readNotes()
-        let n = 0
-        for (const note of list) {
-          if (!ids.has(note.id)) continue
-          const tags = note.tags || []
-          // 已经有这个标签的也算「生效」：确认页上写的是 N 条，回来就得说 N 条，
-          // 不能因为其中几条本来就带这个标签，数字对不上让用户以为漏改了。
-          const merged = [...new Set([...tags, tag])]
-          // 标签上限 8：满了就把最后一个挤掉，保证新加的这个词一定进得去
-          note.tags = merged.length > 8 ? [...merged.slice(0, 7), tag] : merged
-          n += 1
-        }
-        writeNotes(list)
+        // 写交给 store：备份 + 锁 + 原子 rename 都在那一层。
+        // 返回的 count 按「命中的 id 数」算，已经把这个标签的也算 ——
+        // 确认页上写 N 条，回来就得说 N 条，不能因为几条本来就有就少报。
+        const r = addTags([...ids], tag, process.env)
+        if (!r) return { toast: '写入失败，稍后再试' }
+        const n = r.count
         // patch 顺手把输入框清空：不回清的话下次进来框里还留着「验收」，
         // 用户一点提交就又是一批，看着像上次没生效。
         return { toast: `${n} 条已打上「${tag}」`, ...go({ sub: '' }), patch: { tag: '' } }
@@ -2285,7 +2304,8 @@ function buildPanel() {
       forget: () => {
         if (!ui.openId) return { toast: '这条找不到了' }
         if (ui.confirm === `forget:${ui.openId}`) {
-          setDeleted(ui.openId, true)
+          const done = setDeleted(ui.openId, true, process.env)
+          if (!done) return { toast: '写入失败，稍后再试' }
           return go({ openId: '' })
         }
         ui.confirm = `forget:${ui.openId}`
@@ -2299,7 +2319,8 @@ function buildPanel() {
           ui.confirm = `restore:${id}`
           return { refresh: true }
         }
-        setDeleted(id, false)
+        const back = setDeleted(id, false, process.env)
+        if (!back) return { toast: '恢复失败，稍后再试' }
         // 恢复完回这一组（sub 还是 trash-group），列表里那条就没了，
         // 看得出「确实动了」，比停在一条写着「已作废」的详情上强。
         return { toast: '已恢复这一条', ...go({ openId: '' }) }
@@ -2310,8 +2331,10 @@ function buildPanel() {
           ui.confirm = `purge:${ui.openId}`
           return { refresh: true }
         }
-        const id = ui.openId
-        writeNotes(readNotes().filter((n) => n.id !== id))
+        // 不可恢复的动作必须走 store：它会在覆盖前留一份快照，
+        // 并用 tmp→fsync→rename 保证「要么旧文件、要么新文件」，不会写一半。
+        const removed = purgeNote(ui.openId, process.env)
+        if (!removed) return { toast: '删除失败，这条可能已经不在了' }
         return { toast: '已永久删除', ...go({ openId: '' }) }
       },
       // 进对比页：只带 id 进去，不动数据
@@ -2326,7 +2349,7 @@ function buildPanel() {
       'dup-drop': () => {
         const p = ui.dupPair
         if (!p) return { toast: '先选一组' }
-        setDeleted(p.b, true)
+        if (!setDeleted(p.b, true, process.env)) return { toast: '作废失败，稍后再试' }
         ui.dupPair = null
         ui.sub = 'dup'
         return { toast: '已作废 B，可在回收站恢复', refresh: true }
@@ -2335,7 +2358,7 @@ function buildPanel() {
       'dup-drop-a': () => {
         const p = ui.dupPair
         if (!p) return { toast: '先选一组' }
-        setDeleted(p.a, true)
+        if (!setDeleted(p.a, true, process.env)) return { toast: '作废失败，稍后再试' }
         ui.dupPair = null
         ui.sub = 'dup'
         return { toast: '已作废 A，可在回收站恢复', refresh: true }

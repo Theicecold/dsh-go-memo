@@ -132,6 +132,17 @@ ok('配置越界会被夹住', () => {
   assert.equal(saved.expireDays, 0)
 })
 
+ok('注入门槛 minScore：能存、能读回、越界会夹住', () => {
+  // 这一项以前是坏的：loadConfig 里硬编码 minScore: 1，saveConfigFile 又不收这个 key，
+  // 面板上写着「命中门槛可调」，实际怎么改都是 1。测试要把三条路径都钉住。
+  const saved = config.saveConfigFile({ minScore: 7 }, env)
+  assert.equal(saved.minScore, 7, 'saveConfigFile 应把 minScore 写进 config.json 并回读')
+  assert.equal(config.loadConfig({}, env).minScore, 7, 'config.json 里的 minScore 必须压过默认值')
+  assert.equal(config.saveConfigFile({ minScore: 999 }, env).minScore, 20, '上限 20')
+  assert.equal(config.saveConfigFile({ minScore: -5 }, env).minScore, 0, '下限 0')
+  config.saveConfigFile({ minScore: 1 }, env) // 还原成默认，别影响后面的断言
+})
+
 ok('config.json 优先于默认值', () => {
   const merged = config.loadConfig({ recallLimit: 2 }, env)
   assert.equal(merged.recallLimit, 10)
@@ -185,6 +196,44 @@ ok('冷却只记「注入」，检索不触发冷却', () => {
   // recordHits 只更新 c/t，不该写注入专用的 i/it —— 否则手查一次就被自己冷却掉
   assert.equal(stats[c.id].it, undefined, 'recordHits 误写了注入时间')
   assert.equal(stats[c.id].i, undefined, 'recordHits 误写了注入次数')
+})
+
+// ── 面板写入的两个新入口（2026-11-29：面板不再自己写文件）──
+ok('彻底删除：只删目标、留 purge 快照、不存在的 id 返回 null', () => {
+  const n1 = store.addNote({ text: '待彻底删除的条目', tags: ['测试'] }, env)
+  const n2 = store.addNote({ text: '不该被牵连的条目' }, env)
+  const before = store.readNotes(env).length
+
+  const removed = store.purgeNote(n1.id, env)
+  assert.equal(removed.id, n1.id)
+  assert.equal(store.readNotes(env).length, before - 1)
+  assert.ok(!store.readNotes(env).some((n) => n.id === n1.id), '目标还在')
+  assert.ok(store.readNotes(env).some((n) => n.id === n2.id), '误删了别的条目')
+
+  // 不可恢复的动作必须留一份能被找到的快照
+  const snaps = fs.readdirSync(path.join(tmp, 'memo', 'backups')).filter((f) => f.includes('-purge'))
+  assert.ok(snaps.length >= 1, '没有 purge 快照')
+  const saved = fs.readFileSync(path.join(tmp, 'memo', 'backups', snaps[snaps.length - 1]), 'utf8')
+  assert.ok(saved.includes(n1.id), '快照里找不到被删的那条')
+
+  assert.equal(store.purgeNote('m_nope', env), null)
+})
+
+ok('批量加标签：只命中已有 id、满 8 个挤掉最后一个', () => {
+  const tags8 = ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8']
+  const a = store.addNote({ text: '批量打标签甲', tags: tags8 }, env)
+  const b = store.addNote({ text: '批量打标签乙' }, env)
+  const r = store.addTags([a.id, b.id, 'm_missing'], '新分类', env)
+  assert.equal(r.count, 2, '只算真正命中的条数')
+
+  const after = store.readNotes(env)
+  const a2 = after.find((n) => n.id === a.id)
+  assert.equal(a2.tags.length, 8, '标签数超上限')
+  assert.ok(a2.tags.includes('新分类'))
+  assert.ok(!a2.tags.includes('t8'), '满了应该挤掉最后一个')
+  assert.deepEqual(after.find((n) => n.id === b.id).tags, ['新分类'])
+
+  assert.equal(store.addTags([a.id], '   ', env), null, '空标签应拒绝')
 })
 
 fs.rmSync(tmp, { recursive: true, force: true })

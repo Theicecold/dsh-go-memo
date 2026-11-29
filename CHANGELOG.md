@@ -1,6 +1,87 @@
 # 更新日志
 
-## 未发版 — 2026-11-28（等 YG 说发版再编号）
+## v0.11.0 — 2026-11-29
+
+- 记忆可靠性：面板写入走锁、配置项生效、导出与多会话修复
+
+详情：**修 P0——四个「看着有、实际没有」的洞**。全部来自一次外部审查，都是能复现的行为缺陷，
+不是风格问题。
+
+- **面板不再自己写 notes.jsonl**（`panel.js`）：删掉本地那套 `writeNotes / addNote / setDeleted`，
+  写操作全部改走 `store`。此前面板的「记一条 / 加分类 / 批量打标签 / 作废 / 恢复 / 永久删除」
+  都是直接 `fs.writeFileSync` 覆盖文件——不拿锁、不备份、不是原子写。后果有两个：
+  与引擎并发时是标准 read-modify-write 丢更新；「永久删除」写一半断电能把整个文件截断。
+  - **新增 `store.purgeNote()`**：不可恢复的删除现在会先留一份 `-purge` 专属快照，
+    再用 tmp→fsync→rename 换文件。`writeAll` 内部那份备份是分钟级去重的，同一分钟里
+    刚有别的写入时不会重新备份，对不可恢复动作不够。
+  - **新增 `store.addTags()`**：原地改 tags（分类不是事实变更，不该产生新版本），
+    带锁 + 备份 + 原子写，返回真正命中的条数。
+  - 面板「记一条」顺带获得判重、2000 字截断、INDEX.md 重建，以及 id 不再可能同毫秒撞车。
+- **`minScore` 从「摆设」变成真的能用**（`config.js`）：三处一起坏——`loadConfig` 里硬编码成 1、
+  `BOUNDS.minScore` 是个裸数字（走到 `clampNumber` 会解构抛 TypeError）、
+  `saveConfigFile` 根本不收这个 key。面板上写着「命中门槛：低于它的记忆不注入」，改完毫无反应。
+  现在能存、能读回、越界夹到 0–20，并补了三条断言的测试。
+- **`extract: "host"` 接通**（`index.js`）：`extractor` 的 host 分支一直只返回一个
+  `{stage:'host'}` 信号，而 `maybeExtract(...)` 的返回值被 `.catch(()=>{})` 直接扔掉——
+  面板显示「宿主模型（零成本）已开启」，实际一个字节都不会发生。现在信号存进
+  `state.extractHint`，下一轮组装上下文时注入一句「上一轮可能值得记，你自己判断要不要
+  memo_remember」，消费一次即清。
+- **`memo_export` 在 npm 安装形态下不再必坏**（`tools.js` + `scripts/`）：
+  原来 `import('../../scripts/backup-export.mjs')` 从包内 `lib/` 出发会解析到
+  `node_modules/scripts/`（不存在），于是「从 npm 装」的用户一点导出就失败。
+  实现挪进 `dsh-go-memo/scripts/`（跟着包走），仓库根的 `scripts/backup-export.mjs`
+  与 `backup-import.mjs` 改成一行转发壳，旧命令继续可用。
+- 测试：smoke 20 → 23 项（purge 快照、批量打标签、minScore 存取）；补跑面板端到端
+  （mock `dshGo`，真实驱动 actions）与 `apply()` 级端到端（host 信号 → 注入提示）。
+
+### 同一轮的 P1
+
+- **多会话状态隔离**（`index.js`）：`state` 从单例改成 `Map`（每会话一份，最多留 8 个）。
+  原来两个会话并行时，B 回答前会拿 A 的 prompt 去检索并注入，`turns` 也是混着数的
+  （`archiveEvery` 因此永远对不准）。取桶规则：宿主给的 session id 优先，拿不到才回落
+  「最近一次开口的会话」，且**不在 assemble 里新建空桶**——新桶 `injected` 初值是 `true`，
+  会让那一轮永远不注入。
+- **候选落库的分池修正**（`extractor.mjs`）：`noteKind({ text })` 永远返回 fact，
+  于是从对话里提取的生活流水被当成工程口径每轮参与注入。现在把 `tags` 一起传进去
+  （`evidence` 不能传——那会让所有候选都变 event）。
+- **淡忘改用事件时间**（`store.js` / `semantic.mjs`）：`expireDays` 原来拿 `ts` 算，
+  而蒸馏之后所有 `ts` 都是重写那天，等于「旧事永远不过期、刚导入的老事立刻过期」。现在用
+  `eTs` 优先、缺失回退 `ts`。
+- **摘要也服从 `injectBudget`**（`index.js`）：`digestOf` 写死 ~260 字，命中 ≥3 条时
+  用户调的字数上限被绕过。现在按配置截断。
+- **池路由截止 600ms → 1200ms**：路由比召回还紧，但两者冷启动要等同一个 sidecar。
+  实测出现过「路由超时先失败、召回成功」，于是兜底到关键词正则——正是路由想替代的东西。
+- **面板保活治理**（`panel.js` / `index.js`）：连续注册失败只在头 3 次和每 10 次记日志，
+  失败 20 次后停掉定时器；`installPanel` 返回的 stop() 挂到 fiber 的 `dispose` 上，
+  插件重载不再多留一个空转 timer。同时改掉那段自相矛盾的注释（写着「不要用 ctx.inject」，
+  而实际必须用）。
+- **导出脱敏**（`scripts/backup-export.mjs`）：备份文件默认落在 `Download/DSH-Go/`
+  （共享存储），原来把 `extractApi.apiKey` 明文打包进去。现在导出时清空，其余字段保留。
+- 测试：新增 `test/panel.mjs`（6 项）、`test/extractor.mjs`（8 项）、
+  `test/apply.mjs`（5 项，含多会话不串台——把旧单例实现临时改回去会失败，验证过）。
+  `npm test` 从 57 项涨到 79 项。
+
+### 同一轮的 P2（清理与文档）
+
+- **弱相关条目的月份显示修好**（`index.js`）：`stampOf(...).slice(-6, -3)` 从
+  「〔id｜事件 26-11〕」尾部反切，切出来是「26-」，月份永远只有前半截。
+  改成单独算 `monthOf()`，两处共用。
+- **候选文件逐行容错**（`extractor.mjs`）：原来整段 `.map(JSON.parse)` 包一个 try，
+  坏一个字就返回 `[]`，面板看起来像「候选全没了」。现在坏行跳过、其余照常。
+- **`memo_doctor` 报历史遗留文件**（`tools.js`）：`graph.png` / `events-*.jsonl` /
+  `STATE.md` / `*.bak*` 这些改名和重构留下的文件，代码已不再引用。体检里单独一行报
+  「历史遗留 N 个文件 · X KB（可手动删）」，**不进 issues** —— 功能正常，扫出个 ⚠️
+  只会让人以为记忆本坏了。本机实测：6 个文件 / 209 KB。
+- **删掉两处死代码**：`memo_doctor` 里一个空的 `if` 分支、`db.js` 里 `stamp()` 中
+  重复实现却从未使用的 `stat` 闭包；`memo_export` 的 `args?.env` 是 schema 里不存在的参数。
+- **面板的字数门槛收成常量**：`MIN_NOTE_CHARS`，四处判断共用（原来改了容易漏）。
+- **文档漂移**：UX-AUDIT 里「明确不做语义向量检索」加注记（2026-11-28 已推翻，保留原判断
+  与推翻理由）；README 的「每轮注入 ~260 字上限」改成按 `injectBudget`（默认 520）；
+  HANDOFF 的 `scripts/` 说明改成「入口壳，实现在包内」；包 README 的备份命令改成
+  `node node_modules/dsh-go-memo/scripts/backup-export.mjs`。
+- 测试：extractor 8 → 9 项（候选坏行容错）。`npm test` 共 80 项。
+
+### 2026-11-28：从「能存」修到「取得准」
 
 主题：**从「能存」修到「取得准」**。415 条数据实测下来的问题不是存储，是取用——只有 13.7% 进过上下文，
 累计 295 次注入里前 10 条吃掉 163 次。
