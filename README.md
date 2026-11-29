@@ -73,10 +73,10 @@ git clone https://github.com/Theicecold/dsh-go-memo.git
 cd dsh-go-memo
 dsh plugin --profile web add "$(pwd)/dsh-go-memo"
 ```
-</details>
 
 安装脚本会把 `dsh-go-memo` 写进 profile 的 `package.json`；没有自动写的话，手动加进
-`~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles`，然后**重启引擎**（`lib/` 改动都要重启）。
+`~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles`，然后重启引擎（`lib/` 改动都要重启）。
+</details>
 
 ### 语义检索（可选，装了更准）
 
