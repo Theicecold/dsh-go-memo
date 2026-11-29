@@ -58,6 +58,19 @@ const body = changelog.startsWith('# 更新日志\n')
   : `# 更新日志\n\n${entry}${changelog}`
 fs.writeFileSync(changelogFile, body)
 
+// 2.5) README 里写死的安装版本号跟着版本走。
+//      不跟的话忘改一次，按 README 装的人就装到旧版，而且没人会发现。
+const readmeFile = path.join(root, 'README.md')
+if (fs.existsSync(readmeFile)) {
+  const readme = fs.readFileSync(readmeFile, 'utf8')
+  const synced = readme.replace(/dsh-go-memo@\d+\.\d+\.\d+/g, `dsh-go-memo@${version}`)
+  if (synced !== readme) {
+    fs.writeFileSync(readmeFile, synced)
+    const n = (readme.match(/dsh-go-memo@\d+\.\d+\.\d+/g) || []).length
+    console.log(`README 安装命令已同步：${n} 处 → @${version}`)
+  }
+}
+
 // 3) 提交与打标签
 const run = (...args) => execFileSync('git', args, { cwd: root, stdio: 'inherit' })
 run('add', '-A')

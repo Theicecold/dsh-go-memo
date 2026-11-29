@@ -57,11 +57,23 @@ $DSH_HOME/memo/index.sqlite     检索索引，可重建
 
 ## 安装
 
+一行装好，不用下载仓库：
+
+```sh
+dsh plugin --profile web add dsh-go-memo@0.11.0
+```
+
+装完**重启引擎**。
+
+<details>
+<summary>从源码装 / 改了代码要调试</summary>
+
 ```sh
 git clone https://github.com/Theicecold/dsh-go-memo.git
 cd dsh-go-memo
 dsh plugin --profile web add "$(pwd)/dsh-go-memo"
 ```
+</details>
 
 安装脚本会把 `dsh-go-memo` 写进 profile 的 `package.json`；没有自动写的话，手动加进
 `~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles`，然后**重启引擎**（`lib/` 改动都要重启）。
