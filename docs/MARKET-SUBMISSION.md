@@ -1,7 +1,7 @@
 # 上架材料与发布清单（dsh-go 插件市场）
 
 > 给 dsh-go 的「适配 DSH Go」区提交用的材料，以及自己发 npm 的步骤。
-> 写于 2026-11-29，2026-12-24 更新现状：包名 **`dsh-go-memo`**，仓库已 public，npm 已发布 `0.11.0`。
+> 写于 2026-11-29，2026-12-24 更新现状：包名 **`dsh-go-memo`**，仓库已 public，npm 已发布 `0.12.0`。
 
 ---
 
@@ -22,7 +22,7 @@
 
 - 仓库 `https://github.com/Theicecold/dsh-go-memo` 为 **public**；
 - 包名 **`dsh-go-memo`**：根 `package.json` 是工作区/版本源，`dsh-go-memo/package.json` 是实际发布包；
-- npm 上已发布 `0.11.0`；`gh` 已登录；
+- npm 上已发布 `0.12.0`；`gh` 已登录；
 - 后续发版与 npm 发布按 `docs/PUBLISHING.md` 走。
 
 ### 1.2 打包自检
@@ -59,7 +59,7 @@ cd dsh-go-memo && npm publish --access public --registry https://registry.npmjs.
 |---|---|
 | 包名 | `dsh-go-memo` |
 | 显示名 | 记忆本 / Memory Book |
-| 分类 | productivity（`dshGo` 里可加分类标签） |
+| 分类 | memory（`dshGo` 里可加分类标签） |
 | 仓库 | https://github.com/Theicecold/dsh-go-memo |
 | 许可 | MIT |
 | 最低 App 版本 | dsh-go 0.2.0+（原生面板与消息菜单依赖 App 侧 `dshGo` 桥接） |
@@ -120,8 +120,8 @@ cd dsh-go-memo && npm publish --access public --registry https://registry.npmjs.
 
 ## 4. 状态与还没做的
 
-- [x] 仓库 public、包名 `dsh-go-memo`、npm `0.11.0` 已发布
-- [x] tag 与 GitHub Release `v0.11.0`
+- [x] 仓库 public、包名 `dsh-go-memo`、npm `0.12.0` 已发布
+- [x] tag 与 GitHub Release `v0.12.0`
 - [ ] 拍 4 张截图
 - [ ] 向 `ccch1mneyyy/dsh-go-market` 提 PR（条目见 `docs/market-entry/dsh-go-memo.json`）
 - [ ] 把仓库描述改成市场里那句一句话（当前仓库描述仍是旧版「…知识图谱」）

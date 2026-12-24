@@ -60,7 +60,7 @@ $DSH_HOME/memo/index.sqlite     检索索引，可重建
 一行装好，不用下载仓库：
 
 ```sh
-dsh plugin --profile web add dsh-go-memo@0.11.0
+dsh plugin --profile web add dsh-go-memo@0.12.0
 ```
 
 装完**重启引擎**。

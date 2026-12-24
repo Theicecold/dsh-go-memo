@@ -1,7 +1,7 @@
 # 发布到 GitHub 与 npm
 
 > 2026-12-24 核对：仓库 <https://github.com/Theicecold/dsh-go-memo> 为 **public**，默认分支 `master`；
-> npm 包名 `dsh-go-memo`，已发布 `0.11.0`。本机 `git` 与 `gh` 都可用，`gh` 已登录 Theicecold。
+> npm 包名 `dsh-go-memo`，已发布 `0.12.0`。本机 `git` 与 `gh` 都可用，`gh` 已登录 Theicecold。
 
 ## 两个 package.json
 
