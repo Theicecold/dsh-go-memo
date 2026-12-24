@@ -20,7 +20,7 @@
 
 ## 谁决定发版
 
-**只有 YG 明确说「发版」时才发。** 没让发就只 commit + push，不 bump、不打 tag、不发 Release。
+**只有用户明确说「发版」时才发。** 没让发就只 commit + push，不 bump、不打 tag、不发 Release。
 `npm run ship` 已经强制要求 `--confirm`，没有这个参数它直接拒绝执行。
 
 ## 发版节奏：一天最多一个版本

@@ -20,25 +20,57 @@
 //   node scripts/backup-import.mjs <file>     # 真的导入（先自动备份现有数据）
 import fs from 'node:fs'
 import path from 'node:path'
-import { exportDir } from '../lib/store.js'
-import os from 'node:os'
+import { exportDir, memoRoot, memoFile } from '../lib/store.js'
+import { withFileLock } from '../lib/integrity.mjs'
 import crypto from 'node:crypto'
 
-const HOME = process.env.DSH_HOME || path.join(process.env.HOME || os.homedir(), '.dsh')
-const MEMO = path.join(HOME, 'memo')
 const FORMAT = 'dsh-memo-backup'
 const VERSION = 1
 
-function readJsonl(file) {
+/**
+ * 逐行解析 JSONL。坏行绝不静默跳过——跳过一行就等于导出一个「看起来成功、
+ * 实际少了记忆」的备份，换设备恢复时才会发现，已经晚了。
+ * 文件不存在按空处理（第一次用还没有 edges.jsonl 等情况）。
+ */
+function readJsonl(file, label = path.basename(file)) {
+  let raw
   try {
-    return fs
-      .readFileSync(file, 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l))
-  } catch {
-    return []
+    raw = fs.readFileSync(file, 'utf8')
+  } catch (e) {
+    if (e?.code === 'ENOENT') return []
+    throw new Error(`读取 ${label} 失败：${e?.message || e}`)
   }
+  const rows = []
+  const bad = []
+  const lines = raw.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    const text = lines[i].trim()
+    if (!text) continue
+    try {
+      const value = JSON.parse(text)
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        bad.push({ line: i + 1, reason: '不是 JSON 对象', raw: text.slice(0, 120) })
+        continue
+      }
+      rows.push(value)
+    } catch (e) {
+      bad.push({ line: i + 1, reason: String(e?.message || e), raw: text.slice(0, 120) })
+    }
+  }
+  if (bad.length) {
+    const shown = bad.slice(0, 10).map((b) => b.line).join('、')
+    const err = new Error(
+      `${label} 有 ${bad.length} 行坏行（行号：${shown}${bad.length > 10 ? ' 等' : ''}；` +
+        `第 ${bad[0].line} 行：${bad[0].reason}），已拒绝导出。` +
+        `请先修复原文件或从 backups/ 的安全快照恢复后再试。`,
+    )
+    err.code = 'BACKUP_BAD_JSONL'
+    err.badCount = bad.length
+    err.badLines = bad.map((b) => b.line)
+    err.bad = bad
+    throw err
+  }
+  return rows
 }
 
 function readJson(file) {
@@ -68,10 +100,11 @@ function redactConfig(cfg) {
   return out
 }
 
-export function exportBackup(outPath) {
-  const notes = readJsonl(path.join(MEMO, 'notes.jsonl'))
-  const edges = readJsonl(path.join(MEMO, 'edges.jsonl'))
-  const config = redactConfig(readJson(path.join(MEMO, 'config.json')) || {})
+export function exportBackup(outPath, env = process.env) {
+  // 先完整读取并校验 notes/edges，任何坏行都在写文件之前抛错——不留下半份备份。
+  const notes = readJsonl(memoFile('notes.jsonl', env), 'notes.jsonl')
+  const edges = readJsonl(memoFile('edges.jsonl', env), 'edges.jsonl')
+  const config = redactConfig(readJson(memoFile('config.json', env)) || {})
   const data = { notes, edges, config }
   const payload = {
     format: FORMAT,
@@ -98,12 +131,13 @@ export function readBackup(file) {
 }
 
 /** 导入前先备份现有数据（复用 store 的逻辑不方便，这里直接拷文件）。 */
-function snapshotCurrent() {
-  const dir = path.join(MEMO, 'backups')
+function snapshotCurrent(env = process.env) {
+  const root = memoRoot(env)
+  const dir = path.join(root, 'backups')
   fs.mkdirSync(dir, { recursive: true })
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 13)
+  const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 17)
   for (const name of ['notes.jsonl', 'edges.jsonl']) {
-    const src = path.join(MEMO, name)
+    const src = path.join(root, name)
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(dir, `${name.replace('.jsonl', '')}-preimport-${stamp}.jsonl`))
     }
@@ -111,7 +145,7 @@ function snapshotCurrent() {
   return dir
 }
 
-export function importBackup(file, { dryRun = false } = {}) {
+export function importBackup(file, { dryRun = false, env = process.env } = {}) {
   const backup = readBackup(file)
   const notes = backup.data.notes
   const edges = Array.isArray(backup.data.edges) ? backup.data.edges : []
@@ -127,16 +161,23 @@ export function importBackup(file, { dryRun = false } = {}) {
     }
   }
 
-  const backupDir = snapshotCurrent()
-  const tmp = path.join(MEMO, `notes.jsonl.import.${process.pid}`)
-  fs.writeFileSync(tmp, notes.map((n) => JSON.stringify(n)).join('\n') + '\n')
-  fs.renameSync(tmp, path.join(MEMO, 'notes.jsonl'))
-  if (edges.length) {
-    const tmpE = path.join(MEMO, `edges.jsonl.import.${process.pid}`)
-    fs.writeFileSync(tmpE, edges.map((e) => JSON.stringify(e)).join('\n') + '\n')
-    fs.renameSync(tmpE, path.join(MEMO, 'edges.jsonl'))
-  }
-  return { notes: notes.length, live, edges: edges.length, snapshotDir: backupDir }
+  const dir = memoRoot(env)
+  fs.mkdirSync(dir, { recursive: true })
+  // 与 store 共用 notes.jsonl.lock：导入是整文件覆盖，必须排在正在进行的写入后面，
+  // 否则引擎里的下一次写入会把刚导入的内容覆盖掉。
+  const lockPath = memoFile('notes.jsonl.lock', env)
+  return withFileLock(lockPath, () => {
+    const backupDir = snapshotCurrent(env)
+    const writeAtomic = (name, rows) => {
+      const tmp = path.join(dir, `${name}.import.${process.pid}`)
+      fs.writeFileSync(tmp, rows.map((n) => JSON.stringify(n)).join('\n') + (rows.length ? '\n' : ''))
+      fs.renameSync(tmp, path.join(dir, name))
+    }
+    writeAtomic('notes.jsonl', notes)
+    // 备份里没有边也要覆盖成空，不能留下旧关系连到已不存在的 id。
+    writeAtomic('edges.jsonl', edges)
+    return { notes: notes.length, live, edges: edges.length, snapshotDir: backupDir }
+  })
 }
 
 // ── CLI ──────────────────────────────────────────────

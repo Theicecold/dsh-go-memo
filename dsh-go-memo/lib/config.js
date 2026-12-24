@@ -1,10 +1,9 @@
-// 配置：三层合并，后一层覆盖前一层
-//   ① DEFAULTS（代码里的默认值，保证插件永远能跑）
-//   ② cordis 里给的 config（profile 的 cordis.patch.yml，高级用户用）
-//   ③ $DSH_HOME/memo/config.json（设置界面写的那份，普通人用）
-// 这样设置界面改了立刻生效，又不会把手写的 yaml 弄丢。
+// 配置：DEFAULTS → cordis liveConfig（兼容旧的 profile patch）→ config.json。
+// 现在全部设置都在原生面板里，config.json 是界面的那份真源，最后一层覆盖前两层。
 import fs from 'node:fs'
+import path from 'node:path'
 import { memoFile, memoRoot } from './store.js'
+import { withFileLock } from './integrity.mjs'
 
 export const DEFAULTS = {
   enabled: true,        // 总开关：关掉后既不注入也不记
@@ -16,6 +15,7 @@ export const DEFAULTS = {
   expireDays: 0,        // >0 时，超过这么多天的记忆不再参与注入（0 = 永不过期）
   archiveEvery: 12,     // 每 N 轮用户消息提醒一次「该归档了吗」（0 = 关）
   semantic: 'auto',     // 'auto' = 装了本地模型就用语义检索；'off' = 只用词面检索
+  semanticMinScore: 0.5, // 语义召回的余弦门槛（0.3–0.95，独立于词面 minScore）
 
   // ── 自动提取（三层漏斗）───────────────────────────────
   // off  = 不自动提取，只有宿主模型主动调 memo_remember 才写（默认，跟以前一样）
@@ -54,6 +54,7 @@ const BOUNDS = {
   minQueryChars: [1, 50],
   expireDays: [0, 3650],
   archiveEvery: [0, 100],
+  semanticMinScore: [0.3, 0.95],
 }
 
 function clampNumber(key, value, fallback) {
@@ -61,6 +62,13 @@ function clampNumber(key, value, fallback) {
   if (!Number.isFinite(n)) return fallback
   const [lo, hi] = BOUNDS[key]
   return Math.min(hi, Math.max(lo, Math.floor(n)))
+}
+
+function clampDecimal(key, value, fallback) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  const [lo, hi] = BOUNDS[key]
+  return Math.min(hi, Math.max(lo, Math.round(n * 100) / 100))
 }
 
 export function readConfigFile(env) {
@@ -91,6 +99,7 @@ export function loadConfig(yamlConfig, env) {
     // 语义检索开关。关掉只省运行时内存，不省磁盘（onnxruntime 该装还是装了）。
     // 真要省 63MB 得卸 pip 包，那是安装层面的事，配置管不到。
     semantic: ENUMS.semantic.includes(merged.semantic) ? merged.semantic : DEFAULTS.semantic,
+    semanticMinScore: clampDecimal('semanticMinScore', merged.semanticMinScore, DEFAULTS.semanticMinScore),
     extract: ENUMS.extract.includes(merged.extract) ? merged.extract : DEFAULTS.extract,
     extractEvery: clampNumber('extractEvery', merged.extractEvery, DEFAULTS.extractEvery),
     extractMinChars: clampNumber('extractMinChars', merged.extractMinChars, DEFAULTS.extractMinChars),
@@ -104,36 +113,50 @@ export function loadConfig(yamlConfig, env) {
 }
 
 export function saveConfigFile(patch, env) {
-  const current = readConfigFile(env)
-  const next = { ...current }
-  if ('enabled' in patch) next.enabled = patch.enabled !== false
-  if ('autoInject' in patch) next.autoInject = patch.autoInject !== false
-  for (const key of ['recallLimit', 'injectBudget', 'minScore', 'minQueryChars', 'expireDays', 'extractEvery', 'extractMinChars']) {
-    if (key in patch) next[key] = clampNumber(key, patch[key], DEFAULTS[key])
-  }
-  // 枚举字段：只接受白名单
-  if ('semantic' in patch && ENUMS.semantic.includes(patch.semantic)) next.semantic = patch.semantic
-  if ('extract' in patch && ENUMS.extract.includes(patch.extract)) next.extract = patch.extract
-  // extractApi 是对象：逐字段合并，没给的保持原样（这样「只改模型」不会把 key 清掉）
-  if (patch.extractApi && typeof patch.extractApi === 'object') {
-    const cur = next.extractApi || {}
-    const mergedApi = { ...cur }
-    for (const k of ['baseURL', 'apiKey', 'model']) {
-      if (typeof patch.extractApi[k] === 'string' && patch.extractApi[k].trim() !== '') {
-        mergedApi[k] = patch.extractApi[k].trim()
-      }
+  const dir = memoRoot(env)
+  fs.mkdirSync(dir, { recursive: true })
+  const lockPath = path.join(dir, 'config.json.lock')
+  return withFileLock(lockPath, () => {
+    const current = readConfigFile(env)
+    const next = { ...current }
+    if ('enabled' in patch) next.enabled = patch.enabled !== false
+    if ('autoInject' in patch) next.autoInject = patch.autoInject !== false
+    for (const key of ['recallLimit', 'injectBudget', 'minScore', 'minQueryChars', 'expireDays', 'extractEvery', 'extractMinChars', 'archiveEvery']) {
+      if (key in patch) next[key] = clampNumber(key, patch[key], DEFAULTS[key])
     }
-    next.extractApi = mergedApi
-  }
-  // 显式清除 key（面板上「清空 Key」按钮用）
-  if (patch.clearApiKey === true) {
-    next.extractApi = { ...(next.extractApi || {}), apiKey: '' }
-  }
-  // 来源标签名单：整组替换（给了空数组就等回落默认的平台名）
-  if (Array.isArray(patch.eventSources)) {
-    next.eventSources = patch.eventSources.map((x) => String(x || '').trim()).filter(Boolean)
-  }
-  fs.mkdirSync(memoRoot(env), { recursive: true })
-  fs.writeFileSync(memoFile('config.json', env), JSON.stringify(next, null, 2) + '\n')
-  return loadConfig({}, env)
+    if ('semanticMinScore' in patch) next.semanticMinScore = clampDecimal('semanticMinScore', patch.semanticMinScore, DEFAULTS.semanticMinScore)
+    // 枚举字段：只接受白名单
+    if ('semantic' in patch && ENUMS.semantic.includes(patch.semantic)) next.semantic = patch.semantic
+    if ('extract' in patch && ENUMS.extract.includes(patch.extract)) next.extract = patch.extract
+    // extractApi 是对象：逐字段合并，没给的保持原样（这样「只改模型」不会把 key 清掉）
+    if (patch.extractApi && typeof patch.extractApi === 'object') {
+      const cur = next.extractApi || {}
+      const mergedApi = { ...cur }
+      for (const k of ['baseURL', 'apiKey', 'model']) {
+        if (typeof patch.extractApi[k] === 'string' && patch.extractApi[k].trim() !== '') {
+          mergedApi[k] = patch.extractApi[k].trim()
+        }
+      }
+      next.extractApi = mergedApi
+    }
+    // 显式清除 key（面板上「清空 Key」按钮用）
+    if (patch.clearApiKey === true) {
+      next.extractApi = { ...(next.extractApi || {}), apiKey: '' }
+    }
+    // 来源标签名单：整组替换（给了空数组就等回落默认的平台名）
+    if (Array.isArray(patch.eventSources)) {
+      next.eventSources = patch.eventSources.map((x) => String(x || '').trim()).filter(Boolean)
+    }
+    // 原子写：先写同目录临时文件，再 rename。配置文件里有 API key，不把它写进备份。
+    const target = memoFile('config.json', env)
+    const tmp = `${target}.tmp.${process.pid}`
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 })
+    try {
+      fs.renameSync(tmp, target)
+    } catch (e) {
+      try { fs.unlinkSync(tmp) } catch {}
+      throw e
+    }
+    return loadConfig({}, env)
+  })
 }

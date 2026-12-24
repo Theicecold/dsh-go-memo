@@ -19,7 +19,8 @@
 //   · extract='off'  → 完全关闭（默认）
 import fs from 'node:fs'
 import path from 'node:path'
-import { memoRoot, readNotes, addNote, noteKind, updateNote } from './store.js'
+import { memoRoot, readNotes, addNote, noteKind, updateNote, MAX_NOTE_CHARS } from './store.js'
+import { withFileLock } from './integrity.mjs'
 
 const CAND_FILE = 'candidates.jsonl'
 
@@ -52,7 +53,7 @@ export function rulePass(prompt, opts = {}) {
   if (NOISE.some((re) => re.test(p))) return { ok: false, why: '寒暄或指令' }
 
   // 信号词优先于长度门槛。
-  // 实测教训：「她不住青山，住在白鹭区」只有 17 字，被长度门槛拦掉——可它恰恰是
+  // 实测教训：「她不住甲城，住在乙湖区」只有 17 字，被长度门槛拦掉——可它恰恰是
   // 最该记的那种（纠正一条错事实）。短不等于没价值，有信号就该往下送。
   for (const { re, why } of SIGNALS) if (re.test(p)) return { ok: true, why }
 
@@ -121,7 +122,7 @@ text 的硬要求：
 1. 一条一个事实。两件事就分两次输出（但只输出一个 JSON，所以挑最重要的）。
 2. 能脱离这段对话独立看懂——不许出现「上面那个」「刚才说的」。
 3. 写清楚是谁。「她」要明确是谁，「我」要明确是谁。
-4. 别摘录原话。把「她说"你的优点太多"」改写成「她表达感情爱用绝对化说法」。`
+4. 别摘录原话。把「她说"你对我真好"」改写成「她习惯用具体的行动表达关心」。`
 
 /**
  * 调外部模型做提取。OpenAI 兼容接口（/chat/completions）。
@@ -205,36 +206,58 @@ export function readCandidates(env = process.env) {
 }
 
 function writeCandidates(list, env) {
+  const file = candFile(env)
+  const tmp = `${file}.tmp.${process.pid}`
   try {
     fs.mkdirSync(memoRoot(env), { recursive: true })
-    fs.writeFileSync(candFile(env), list.map((c) => JSON.stringify(c)).join('\n') + '\n')
+    fs.writeFileSync(tmp, list.map((c) => JSON.stringify(c)).join('\n') + '\n')
+    fs.renameSync(tmp, file)
+    return true
   } catch {
-    /* 写不进去不影响主流程 */
+    try { fs.unlinkSync(tmp) } catch {}
+    return false
   }
+}
+
+function candidateLock(env) {
+  return path.join(memoRoot(env), `${CAND_FILE}.lock`)
 }
 
 /** 存一条待确认候选。只留最近 200 条。 */
 export function pushCandidate(cand, env = process.env) {
-  const list = readCandidates(env)
-  const item = {
-    id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    ts: Date.now(),
-    state: 'pending',
-    ...cand,
+  try {
+    return withFileLock(candidateLock(env), () => {
+      const list = readCandidates(env)
+      const item = {
+        id: `c_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        ts: Date.now(),
+        state: 'pending',
+        ...cand,
+      }
+      list.push(item)
+      return writeCandidates(list.slice(-200), env) ? item : null
+    })
+  } catch {
+    return null
   }
-  list.push(item)
-  writeCandidates(list.slice(-200), env)
-  return item
 }
 
 /** 候选状态更新（accepted / rejected）。 */
 export function setCandidateState(id, state, env = process.env) {
-  const list = readCandidates(env)
-  const at = list.findIndex((c) => c.id === id)
-  if (at < 0) return null
-  list[at] = { ...list[at], state, decidedAt: Date.now() }
-  writeCandidates(list, env)
-  return list[at]
+  try {
+    return withFileLock(candidateLock(env), () => {
+      const list = readCandidates(env)
+      const at = list.findIndex((c) => c.id === id)
+      if (at < 0) return null
+      const next = { ...list[at], state, decidedAt: Date.now() }
+      // 处理完的候选不再需要保留用户原话（可能含隐私）；只留候选事实和判定理由。
+      delete next.prompt
+      list[at] = next
+      return writeCandidates(list, env) ? list[at] : null
+    })
+  } catch {
+    return null
+  }
 }
 
 // ── 主入口 ──────────────────────────────────────────────
@@ -303,41 +326,80 @@ export async function maybeExtract({ prompt, reply, turn, env = process.env, cfg
     },
     env,
   )
+  if (!cand) return null
   log(`提取：产出候选 ${cand.id}（${result.action}）`)
   return { stage: 'api', why: `${r1.why} / ${r2.why}`, candidate: cand }
 }
 
-/** 把候选落成真正的记忆（用户确认后调）。 */
-export function acceptCandidate(id, env = process.env) {
-  const list = readCandidates(env)
-  const cand = list.find((c) => c.id === id)
-  if (!cand || cand.state !== 'pending') return null
-  const c = cand.candidate || {}
+/**
+ * 把候选落成真正的记忆（用户确认后调）。
+ *
+ * override 允许用户在收下前顺手改一改：{ text?, tags?, aliases? }。
+ * 只覆盖显式给出的字段（undefined 不算），trim/上限与 addNote 一致；
+ * 正文为空时直接报 ok:false，候选保持 pending 不被消费。
+ */
+export function acceptCandidate(id, env = process.env, override = {}) {
   try {
-    if (c.action === 'update' && c.targetId) {
-      const r = updateNote(c.targetId, { text: c.text, tags: c.tags, aliases: c.aliases }, env)
-      setCandidateState(id, 'accepted', env)
-      return r
-    }
-    // 分池必须看 tags：原来只传 { text }，noteKind 永远返回 fact，
-    // 于是带来源标签（微信 / 某人的昵称）的生活流水被提取进来后，会当成工程口径每轮参与注入。
-    // 注意不要把 evidence 传进 noteKind——noteKind 里 evidence 是「算 event」的判据，
-    // 而这里的 evidence 只是出处标注，传进去会让所有候选都变 event。
-    const tags = c.tags || []
-    const n = addNote(
-      {
-        text: c.text,
-        tags,
-        aliases: c.aliases || [],
-        kind: noteKind({ text: c.text, tags }),
-        evidence: '自动提取',
-      },
-      env,
-    )
-    setCandidateState(id, 'accepted', env)
-    return n
+    return withFileLock(candidateLock(env), () => {
+      const list = readCandidates(env)
+      const cand = list.find((c) => c.id === id)
+      if (!cand || cand.state !== 'pending') return null
+      const c = cand.candidate || {}
+      const ov = override && typeof override === 'object' ? override : {}
+      const asList = (v) => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[,，、\n]/) : [])
+      const cleanTags = (v) =>
+        asList(v)
+          .map((t) => String(t).trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      const cleanAliases = (v) =>
+        asList(v)
+          .map((a) => String(a).trim().slice(0, 60))
+          .filter(Boolean)
+          .slice(0, 8)
+      // 覆盖字段只在显式给出时生效；没给就沿用候选里的字段（没改过）
+      const text = String((ov.text !== undefined ? ov.text : c.text) ?? '')
+        .trim()
+        .slice(0, MAX_NOTE_CHARS)
+      if (!text) return { ok: false, error: '文本为空' }
+      const tags =
+        ov.tags !== undefined ? cleanTags(ov.tags) : c.tags !== undefined ? cleanTags(c.tags) : undefined
+      const aliases =
+        ov.aliases !== undefined
+          ? cleanAliases(ov.aliases)
+          : c.aliases !== undefined
+            ? cleanAliases(c.aliases)
+            : undefined
+      let result
+      if (c.action === 'update' && c.targetId) {
+        const r = updateNote(c.targetId, { text, tags, aliases }, env)
+        if (!r?.note) return { ok: false, error: '目标记忆不存在或写入失败' }
+        result = r
+      } else {
+        // 分池必须看 tags：原来只传 { text }，noteKind 永远返回 fact，
+        // 于是带来源标签（微信 / 某人的昵称）的生活流水被提取进来后，会当成工程口径每轮参与注入。
+        // 注意不要把 evidence 传进 noteKind——noteKind 里 evidence 是「算 event」的判据，
+        // 而这里的 evidence 只是出处标注，传进去会让所有候选都变 event。
+        const useTags = tags || []
+        const n = addNote(
+          {
+            text,
+            tags: useTags,
+            aliases: aliases || [],
+            kind: noteKind({ text, tags: useTags }),
+            evidence: '自动提取',
+          },
+          env,
+        )
+        if (!n) return { ok: false, error: '写入失败' }
+        result = n
+      }
+      const marked = setCandidateState(id, 'accepted', env)
+      if (!marked) return { ok: false, error: '记忆已写入，但候选状态保存失败，请手动核对' }
+      return result
+    })
   } catch (e) {
-    return null
+    return { ok: false, error: String(e?.message || e) }
   }
 }
 // ── 连接测试 ────────────────────────────────────────────
@@ -406,7 +468,8 @@ export async function runApiTest(env = process.env, cfg) {
       clearTimeout(timer)
     }
   }
-  const payload = { ts: Date.now(), ms: Date.now() - started, model: api.model || '', baseURL: api.baseURL || '', ...result }
+  // 不把 baseURL 写进结果文件：地址里可能带查询串/凭据，面板显示也用不到它。
+  const payload = { ts: Date.now(), ms: Date.now() - started, model: api.model || '', ...result }
   try {
     fs.mkdirSync(memoRoot(env), { recursive: true })
     fs.writeFileSync(testFile(env), JSON.stringify(payload, null, 2) + '\n')

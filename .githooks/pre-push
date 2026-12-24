@@ -1,6 +1,6 @@
 #!/bin/sh
-# 推之前两道闸：① 私人称呼/真实地名  ② 测试。任一不过就不让推。
-# （免费私有仓没有分支保护，用这个替代。）
+# 推之前两道闸：① 私人称呼/真实地名  ② 完整测试。任一不过就不让推。
+# （仓库现在是 public 也建议保留这道本地护栏。）
 # 只在推「非标签」时跑，避免 `git push --tags` 再跑一遍。
 #
 # 敏感词名单**不放在仓库里**：仓库里写死就等于把要保护的东西又交出去了。
@@ -28,9 +28,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "pre-push: 干净"
   fi
 
-  echo "pre-push: 跑测试（$(basename "$local_ref")）…"
-  node test/smoke.mjs || { echo "pre-push: 冒烟测试失败，已阻止推送"; exit 1; }
-  node test/graph.mjs || { echo "pre-push: 主题/图谱测试失败，已阻止推送"; exit 1; }
+  echo "pre-push: 跑完整测试 npm test（$(basename "$local_ref")）…"
+  npm test || { echo "pre-push: npm test 失败，已阻止推送"; exit 1; }
   break
 done
 echo "pre-push: 测试通过"

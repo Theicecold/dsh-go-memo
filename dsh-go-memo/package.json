@@ -52,6 +52,11 @@
           },
           "icon": "save"
         }
+      ],
+      "turn.note": [
+        {
+          "id": "used"
+        }
       ]
     }
   },
@@ -62,7 +67,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "license": "MIT",
-  "author": "YG <zyllovelys@users.noreply.github.com>",
+  "author": "Theicecold <zyllovelys@users.noreply.github.com>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Theicecold/dsh-go-memo.git"

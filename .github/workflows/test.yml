@@ -14,7 +14,5 @@ jobs:
           node-version: '24'
       - name: 环境信息
         run: node -v && node -e "require('node:sqlite'); console.log('node:sqlite 可用')"
-      - name: 冒烟测试（写入/判重/检索/淡忘/配置）
-        run: node test/smoke.mjs
-      - name: 主题层与图谱测试
-        run: node test/graph.mjs
+      - name: 完整测试（npm test）
+        run: npm test

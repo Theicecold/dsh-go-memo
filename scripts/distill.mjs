@@ -134,7 +134,7 @@ for (const r of raw.sort((x, y) => y.weight - x.weight)) {
 // 查重提示：这条候选和新库里哪条最像（让人一眼看出"已经有了"）
 let store = null
 try {
-  store = await import(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-memo', 'lib', 'store.js'))
+  store = await import(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-go-memo', 'lib', 'store.js'))
 } catch {
   store = null
 }

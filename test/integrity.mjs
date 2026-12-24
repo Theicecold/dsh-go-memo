@@ -15,6 +15,7 @@ const integrityPath = path.resolve(here, '../dsh-go-memo/lib/integrity.mjs')
 
 const store = await import(storePath)
 const integrity = await import(integrityPath)
+const backupMod = await import(path.resolve(here, '../dsh-go-memo/scripts/backup-export.mjs'))
 
 let pass = 0
 let fail = 0
@@ -332,7 +333,7 @@ ok('超过 30 秒的残锁会被自动作废（进程被杀留下的）', () => 
   assert.equal(fs.existsSync(lockPath), false, '释放后锁文件还在')
 })
 
-ok('同进程重入不会自锁死（updateNote → addNote 就靠这个）', () => {
+ok('同进程重入不会自锁死（嵌套写路径靠这个）', () => {
   const r1 = integrity.acquireFileLock(lockPath, { timeoutMs: 200 })
   const r2 = integrity.acquireFileLock(lockPath, { timeoutMs: 200 }) // 第二次必须立刻成功
   try {
@@ -355,6 +356,89 @@ ok('新鲜锁（2 秒前、别的 pid）不会被误判失效', () => {
   }
   assert.ok(caught && caught.code === 'LOCK_TIMEOUT', '把活锁当死锁抢了')
   fs.unlinkSync(lockPath)
+})
+
+// ── 5. 备份导出/导入的安全边界 ──────────────────────────────
+console.log('\n5) 备份导出 / 导入')
+
+await okAsync('导出：坏行拒绝导出、不写文件，并报告坏行数量与行号', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-export-bad-'))
+  try {
+    const envB = { DSH_HOME: root }
+    const dir = path.join(root, 'memo')
+    fs.mkdirSync(dir, { recursive: true })
+    const good1 = JSON.stringify({ id: 'm_1', ts: 1, text: '好行一', deleted: false })
+    const good2 = JSON.stringify({ id: 'm_2', ts: 2, text: '好行二', deleted: false })
+    // 第 2 行是写坏的半截 JSON
+    fs.writeFileSync(path.join(dir, 'notes.jsonl'), [good1, '{"id":"m_bad","text":"断了', good2].join('\n') + '\n')
+    fs.writeFileSync(path.join(dir, 'edges.jsonl'), JSON.stringify({ src: 'm_1', dst: 'm_2', rel: 'depends' }) + '\n')
+    const out = path.join(root, 'out', 'backup.json')
+    let caught = null
+    try {
+      backupMod.exportBackup(out, envB)
+    } catch (e) {
+      caught = e
+    }
+    assert.ok(caught, '坏行没有拒绝导出')
+    assert.equal(caught.badCount, 1)
+    assert.deepEqual(caught.badLines, [2])
+    assert.match(caught.message, /1 行坏行/)
+    assert.match(caught.message, /行号：2/)
+    assert.equal(fs.existsSync(out), false, '坏行时仍写了导出文件')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+await okAsync('导出/导入使用传入的 env 路径；成功导出带完整 notes/edges', async () => {
+  const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-export-env-'))
+  const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-export-decoy-'))
+  const rootC = fs.mkdtempSync(path.join(os.tmpdir(), 'memo-export-import-'))
+  const prevHome = process.env.DSH_HOME
+  try {
+    const envA = { DSH_HOME: rootA }
+    const dirA = path.join(rootA, 'memo')
+    fs.mkdirSync(dirA, { recursive: true })
+    const notes = [
+      { id: 'm_1', ts: 1, text: '导出第一条', deleted: false },
+      { id: 'm_2', ts: 2, text: '导出第二条', deleted: true },
+    ]
+    const edges = [{ src: 'm_1', dst: 'm_2', rel: 'depends' }]
+    fs.writeFileSync(path.join(dirA, 'notes.jsonl'), notes.map((n) => JSON.stringify(n)).join('\n') + '\n')
+    fs.writeFileSync(path.join(dirA, 'edges.jsonl'), edges.map((e) => JSON.stringify(e)).join('\n') + '\n')
+    fs.writeFileSync(
+      path.join(dirA, 'config.json'),
+      JSON.stringify({ enabled: true, extractApi: { apiKey: 'secret-key', model: 'x' } }),
+    )
+    // 诱饵目录：进程环境指到这里；若实现偷用 process.env 而不是传入的 env，就会导错/写错地方
+    fs.mkdirSync(path.join(rootB, 'memo'), { recursive: true })
+    fs.writeFileSync(
+      path.join(rootB, 'memo', 'notes.jsonl'),
+      JSON.stringify({ id: 'm_decoy', ts: 1, text: '诱饵', deleted: false }) + '\n',
+    )
+    process.env.DSH_HOME = rootB
+    const out = path.join(rootA, 'backup.json')
+    const r = backupMod.exportBackup(out, envA)
+    assert.equal(r.counts.notes, 2, '导出没有用传入 env 的 notes')
+    assert.equal(r.counts.edges, 1, '导出没有用传入 env 的 edges')
+    const payload = JSON.parse(fs.readFileSync(out, 'utf8'))
+    assert.equal(payload.data.notes.length, 2)
+    assert.equal(payload.data.edges.length, 1)
+    assert.equal(payload.data.config.extractApi.apiKey, '', 'config 里的 API Key 没脱敏')
+
+    // 导入也走传入 env：写进 rootC，不动诱饵目录
+    const r2 = backupMod.importBackup(out, { env: { DSH_HOME: rootC } })
+    assert.equal(r2.notes, 2)
+    assert.equal(r2.edges, 1)
+    const importedNotes = fs.readFileSync(path.join(rootC, 'memo', 'notes.jsonl'), 'utf8')
+    assert.ok(importedNotes.includes('导出第一条') && importedNotes.includes('导出第二条'))
+    assert.ok(fs.readFileSync(path.join(rootC, 'memo', 'edges.jsonl'), 'utf8').includes('depends'))
+    assert.ok(r2.snapshotDir.startsWith(path.join(rootC, 'memo')), '导入快照没落在传入 env 的目录')
+    assert.ok(fs.readFileSync(path.join(rootB, 'memo', 'notes.jsonl'), 'utf8').includes('诱饵'), '诱饵目录被误写')
+  } finally {
+    process.env.DSH_HOME = prevHome
+    for (const root of [rootA, rootB, rootC]) fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // ── 收尾 ────────────────────────────────────────────────────

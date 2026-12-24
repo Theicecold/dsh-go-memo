@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const store = await import(path.join(root, 'dsh-memo', 'lib', 'store.js'))
+const store = await import(path.join(root, 'dsh-go-memo', 'lib', 'store.js'))
 
 const SIGNALS = [
   ['约定', /下次|以后|明天|周末|周[一二三四五六日]|点[一二三四五六七八九十]|见面|约|记得/],

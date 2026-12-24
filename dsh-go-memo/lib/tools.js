@@ -2,10 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 // 四个工具：记、查、忘、看目录。
 // 每一个都返回 { summary }，summary 是一句人话，模型和界面都直接能读。
-import { addNote, readNotes, searchNotes, setDeleted, rebuildIndex, memoRoot, memoFile, recordHits, renderHits, noteKind, updateNote, backupNotes, backupStatus, verifyNotes, notesLockStatus, exportDir } from './store.js'
+import { addNote, readNotes, searchNotes, setDeleted, mergeNotes, rebuildIndex, memoRoot, memoFile, recordHits, noteKind, updateNote, backupNotes, backupStatus, verifyNotes, notesLockStatus, exportDir } from './store.js'
 import { catalog, topicPack, neighbors, link, RELS, searchFts } from './db.js'
-import { semanticStatus, findSimilarPairs } from './semantic.mjs'
-import { loadCards, rebuildCards } from './cards.mjs'
+import { semanticStatus, findSimilarPairs, recallSemantic } from './semantic.mjs'
+import { loadCards, rebuildCards, eventDate } from './cards.mjs'
 import { findContradictions } from './contradictions.mjs'
 import { readCandidates, setCandidateState, acceptCandidate } from './extractor.mjs'
 
@@ -26,11 +26,61 @@ const OUT = {
   render: (_args, value) => textOut(value?.summary ?? '（无输出）'),
 }
 
+const REMEMBER_VIEW_KEY = 'dsh-go/view'
+const REMEMBER_CARD_MAX_BYTES = 4 * 1024
+
+/**
+ * memo_remember 的可见工具卡。纯展示：异常、超预算一律退化成「没有卡」，
+ * 绝不因为画卡失败让一次记住操作整体报错。原有 render/summary 保持不动。
+ */
+export function rememberPresentationMeta(args, value) {
+  try {
+    if (!value || typeof value !== 'object' || value.ok === false) return {}
+    const duplicate = value.duplicate === true
+    const raw = value.text ?? value.note?.text ?? args?.text ?? ''
+    const clean = String(raw ?? '').replace(/\s+/g, ' ').trim()
+    const fallback = duplicate ? '已经在记忆本里了' : '已写入记忆本'
+    const body = clean || fallback
+    const text = body.length > 80 ? `${body.slice(0, 79)}…` : body
+    const view = {
+      type: 'stack',
+      title: duplicate ? '已经在记忆本里' : '已记到记忆本',
+      children: [
+        { type: 'text', text },
+        {
+          type: 'callout',
+          text: duplicate ? '这条已经记着了，没有重复写入。' : '已写入记忆本，之后的对话里可能被想起来。',
+          tone: duplicate ? 'info' : 'good',
+        },
+      ],
+    }
+    if (Buffer.byteLength(JSON.stringify(view), 'utf8') > REMEMBER_CARD_MAX_BYTES) return {}
+    return { [REMEMBER_VIEW_KEY]: view }
+  } catch {
+    return {}
+  }
+}
+
+const REMEMBER_OUT = { ...OUT, presentationMeta: rememberPresentationMeta }
+
 export function registerTools(tools, deps) {
   const { env, warn } = deps
+  const DISABLED_SUMMARY = '记忆本总开关已关闭，请到记忆本面板 → 整理 → 全部设置开启。'
   const reg = (definition) => {
+    const execute = definition.execute
     try {
-      tools.register(definition)
+      // 总开关在每次执行前现查，而不是注册时决定：关掉后工具仍然存在，
+      // 但任何读写/检索都不执行，只回一句明确提示。这样面板一开就立刻恢复，
+      // 也不用重启引擎重新注册。
+      tools.register({
+        ...definition,
+        async execute(...args) {
+          if (deps.config?.()?.enabled === false) {
+            return { ok: false, disabled: true, summary: DISABLED_SUMMARY }
+          }
+          return execute.apply(definition, args)
+        },
+      })
     } catch (error) {
       warn(`工具 ${definition.name} 注册失败：${error?.message || error}`)
     }
@@ -43,7 +93,7 @@ export function registerTools(tools, deps) {
       '写之前先问自己「以后什么情况下会需要翻出这条」——答案说不出来就别写。\n\n' +
       '质量三原则（直接决定以后能不能被搜到）：\n' +
       '1. 一条一个事实。两件事就写两条，别挤在一句里。\n' +
-      '2. 别摘录原话。把「她说"你的优点太多 出发点都是为了我"」改写成「她表达感情爱用绝对化说法（"你所有出发点都是为了我"）——这既是她的风格也是她要的安全感」。' +
+      '2. 别摘录原话。把「她说"你对我真好"」改写成「她习惯用具体的行动表达关心」。' +
       '前者搜不出来，后者能。\n' +
       '3. 主体写清楚。写「她」还是「用户」还是「某个插件」，看的人（未来的你）得能立刻对上号。别用「上面那个」「刚才说的」。',
     parameters: {
@@ -67,10 +117,17 @@ export function registerTools(tools, deps) {
             '这一栏决定以后信不信它——实测过两次内容错误（住址写成学校、见面日期差两个月），都是自动提取来的。' +
             '标注「自动提取」的条目，引用前应该先跟用户确认。',
         },
+        kind: {
+          type: 'string',
+          enum: ['fact', 'event'],
+          description:
+            '可选：分池。fact=长期有效的口径/偏好/工程结论；event=带来源标签的生活流水/对话事件。' +
+            '不写就按 tags 里的来源标签推断，推断结果会落盘。',
+        },
       },
       required: ['text'],
     },
-    output: OUT,
+    output: REMEMBER_OUT,
     async execute(args) {
       const note = addNote(
         {
@@ -79,35 +136,105 @@ export function registerTools(tools, deps) {
           aliases: args?.aliases || [],
           session: deps.session(),
           evidence: String(args?.evidence || '').trim().slice(0, 200),
+          kind: args?.kind === 'fact' || args?.kind === 'event' ? args.kind : '',
         },
         env,
       )
       if (!note) return { ok: false, summary: '这条内容是空的，没有写入。' }
-      if (note.duplicate) return { id: note.id, ok: true, summary: `记忆本里已经有这条了（${note.id}），没有重复写入：${oneLine(note)}` }
-      return { id: note.id, ok: true, summary: `已记住（${note.id}）：${oneLine(note)}\n目录已更新：${memoFile('INDEX.md', env)}` }
+      if (note.duplicate) {
+        return {
+          id: note.id,
+          ok: true,
+          duplicate: true,
+          text: note.text,
+          summary: `记忆本里已经有这条了（${note.id}），没有重复写入：${oneLine(note)}`,
+        }
+      }
+      return {
+        id: note.id,
+        ok: true,
+        text: note.text,
+        summary: `已记住（${note.id}）：${oneLine(note)}\n目录已更新：${memoFile('INDEX.md', env)}`,
+      }
     },
   })
 
   reg({
     name: 'memo_search',
-    description: '在记忆本里按词面检索。想知道「以前定过什么口径」「用户说过什么偏好」时调用。',
+    description:
+      '在记忆本里检索。默认按词面（关键词）检索；传 semantic:true 时走语义检索（按意思找，模型不可用时自动退回词面）。' +
+      '想知道「以前定过什么口径」「用户说过什么偏好」时调用。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         query: { type: 'string', description: '要查的内容，用几个关键词就够' },
         limit: { type: 'number', description: '最多返回几条，默认 5' },
+        semantic: {
+          type: 'boolean',
+          description:
+            'true=按语义找（同义改写也能命中，每条带余弦百分比）；默认 false 只用词面检索。语义没有足够相近的条目时可用 semantic:false 再试词面搜。',
+        },
+        kind: {
+          type: 'string',
+          enum: ['fact', 'event'],
+          description: '可选：只在 fact（长期口径）或 event（生活流水）某一个池里找',
+        },
       },
       required: ['query'],
     },
     output: OUT,
     async execute(args) {
       const limit = Math.min(20, Math.max(1, Number(args?.limit) || 5))
-      const hits = searchNotes(args?.query, env, limit, { expireDays: deps.config?.().expireDays })
-      if (hits.length === 0) return { hits: 0, summary: `记忆本里没有和「${args?.query}」相关的内容。` }
-      recordHits(hits.map((h) => h.note.id), env)
-      const lines = hits.map((h, i) => `${i + 1}. ${h.note.id} ${oneLine(h.note)}`)
-      return { hits: hits.length, summary: `命中 ${hits.length} 条：\n${lines.join('\n')}` }
+      const query = args?.query
+      const cfg = deps.config?.() || {}
+      const expireDays = cfg.expireDays
+      const kind = args?.kind === 'fact' || args?.kind === 'event' ? args.kind : ''
+      // 词面检索（也是语义不可用时的退路）。note 是可选的前置说明，会拼在 summary 最前面。
+      const lexical = (note = '') => {
+        const hits = searchNotes(query, env, limit, { expireDays, ...(kind ? { kind } : {}) })
+        const prefix = note ? `${note}\n` : ''
+        if (hits.length === 0) {
+          return { hits: 0, via: 'lexical', summary: `${prefix}记忆本里没有和「${query}」相关的内容。` }
+        }
+        recordHits(hits.map((h) => h.note.id), env)
+        const lines = hits.map((h, i) => `${i + 1}. ${h.note.id} ${oneLine(h.note)}`)
+        return { hits: hits.length, via: 'lexical', summary: `${prefix}命中 ${hits.length} 条：\n${lines.join('\n')}` }
+      }
+      // 默认行为保持不变：只做词面检索
+      if (args?.semantic !== true) return lexical()
+      // 设置里把语义检索关了：尊重设置，直接走词面并说明
+      if (cfg.semantic === 'off') return lexical('语义检索已在设置中关闭，已退回词面搜索')
+      const semanticMinScore = Math.min(0.95, Math.max(0.3, Number(cfg.semanticMinScore) || 0.5))
+      let semanticHits = null
+      try {
+        semanticHits = await recallSemantic(query, env, limit, {
+          minCos: semanticMinScore,
+          expireDays,
+          ...(kind ? { kind } : {}),
+        })
+      } catch {
+        semanticHits = null
+      }
+      // null = 模型不可用（没装/加载失败/超时）：退回词面，并明确告诉调用方
+      if (semanticHits === null) return lexical('语义模型不可用，已退回词面搜索')
+      // [] = 模型说没有足够相近的：这是有效结论，别硬塞词面结果
+      if (semanticHits.length === 0) {
+        return {
+          hits: 0,
+          via: 'semantic',
+          summary: '没有足够相近的记忆，可用 semantic:false 再试词面搜',
+        }
+      }
+      recordHits(semanticHits.map((h) => h.note.id), env)
+      const lines = semanticHits.map(
+        (h, i) => `${i + 1}. ${(Number(h.cos || 0) * 100).toFixed(1)}% ${h.note.id} ${oneLine(h.note)}`,
+      )
+      return {
+        hits: semanticHits.length,
+        via: 'semantic',
+        summary: `语义命中 ${semanticHits.length} 条（余弦门槛 ${semanticMinScore}）：\n${lines.join('\n')}`,
+      }
     },
   })
 
@@ -178,8 +305,9 @@ export function registerTools(tools, deps) {
       const relText = rel.length
         ? `\n关系：${rel.map((e) => `${e.src === note.id ? `→${e.rel}→ ${e.dst}` : `←${e.rel}← ${e.src}`}`).join('；')}`
         : ''
+      const status = note.deleted ? '已作废' : note.supersededBy ? '已被新版本取代' : '正常'
       return {
-        summary: `${note.text}\n\n标签：${(note.tags || []).join('/') || '无'} · 别名：${(note.aliases || []).join('/') || '无'} · 状态：${note.deleted ? '已作废' : '正常'}${relText}`,
+        summary: `${note.text}\n\n标签：${(note.tags || []).join('/') || '无'} · 别名：${(note.aliases || []).join('/') || '无'} · 状态：${status}${relText}`,
       }
     },
   })
@@ -296,7 +424,9 @@ export function registerTools(tools, deps) {
         filter: {
           type: 'string',
           enum: ['persona', 'event', 'all'],
-          description: 'persona=没有事件时间的人设/常驻事实；event=有日期的流水事件；all=全部',
+          description:
+            'persona=生活池（event）里没有事件时间的常驻人设/关系事实（工程口径 fact 不在此列）；' +
+            'event=带事件时间 eTs 的条目；all=全部',
         },
         limit: { type: 'number', description: '这批取几条，默认 20，最多 50' },
         offset: { type: 'number', description: '从第几条开始（分页用），默认 0' },
@@ -307,7 +437,7 @@ export function registerTools(tools, deps) {
       const filter = String(args?.filter || 'persona')
       const limit = Math.min(50, Math.max(1, Number(args?.limit) || 20))
       const offset = Math.max(0, Number(args?.offset) || 0)
-      const all = readNotes(env).filter((n) => !n.deleted)
+      const all = readNotes(env).filter((n) => !n.deleted && !n.supersededBy)
       // persona 要排除 fact 池：工程口径（「插件清理口径」这类）本来就没有事件日期，
       // 按「无 eTs」筛会把它们当成待清洗的人设混进来（实测 65 条里混了 33 条工程记忆）。
       // 人设 = 生活池里没有事件时间的那些。
@@ -346,7 +476,10 @@ export function registerTools(tools, deps) {
         ids: { type: 'array', items: { type: 'string' }, description: '被合并的旧记忆 id' },
         tags: { type: 'array', items: { type: 'string' }, description: '可选标签' },
         aliases: { type: 'array', items: { type: 'string' }, description: '可选：其它说法' },
-        eTs: { type: 'number', description: '可选：事情发生时间（毫秒时间戳），不给就从正文抽' },
+        eTs: {
+          type: 'number',
+          description: '可选：事情发生时间（毫秒时间戳）；不给就取旧条目里最早的事件时间，再没有就从正文日期解析',
+        },
         keep: { type: 'boolean', description: 'true=只写新条目不删旧的（默认删）' },
         dryRun: { type: 'boolean', description: 'true=只预览会写什么、会删什么，不动数据（批量操作前先跑这个）' },
       },
@@ -359,7 +492,7 @@ export function registerTools(tools, deps) {
       const ids = Array.isArray(args?.ids) ? args.ids.map(String) : []
       if (!ids.length) return { summary: 'ids 不能空（要合并哪几条）' }
 
-      const all = readNotes(env).filter((n) => !n.deleted)
+      const all = readNotes(env).filter((n) => !n.deleted && !n.supersededBy)
       const targets = ids.map((id) => all.find((n) => n.id === id)).filter(Boolean)
       if (targets.length !== ids.length) {
         const missing = ids.filter((id) => !all.some((n) => n.id === id))
@@ -372,6 +505,7 @@ export function registerTools(tools, deps) {
         const fromOld = targets.map((n) => Number(n.eTs) || 0).filter(Boolean)
         eTs = fromOld.length ? Math.min(...fromOld) : 0
       }
+      if (!eTs) eTs = eventDate(text) || 0
 
       if (args?.dryRun === true) {
         const lines = targets.map((n) => `  - ${n.id} ${n.text.slice(0, 40)}`)
@@ -386,27 +520,31 @@ export function registerTools(tools, deps) {
       // 写之前自动快照。出事了好回滚——今天三次事故都是手动 cp 才救回来的。
       backupNotes(env, 'merge')
 
-      const created = addNote(
+      const r = mergeNotes(
         {
           text,
+          ids,
           tags: args?.tags || targets.flatMap((n) => n.tags || []).slice(0, 6),
           aliases: args?.aliases || [],
           kind: targets.some((n) => noteKind(n) === 'event') ? 'event' : 'fact',
           eTs,
-          force: true,
+          keep: args?.keep === true,
         },
         env,
       )
-      if (!created) return { summary: '写入失败' }
-
-      let retired = 0
-      if (args?.keep !== true) {
-        for (const n of targets) {
-          if (n.id === created.id) continue
-          setDeleted(n.id, true, env)
-          retired += 1
+      if (r?.error === 'duplicate') {
+        return {
+          ok: false,
+          duplicate: true,
+          id: r.note?.id,
+          summary:
+            `已有一条有效记忆内容相同（${r.note?.id}）：${String(r.note?.text || '').slice(0, 60)}\n` +
+            `没有写入新条目，旧记忆也没有被改动。`,
         }
       }
+      if (!r || r.error || !r.note) return { summary: '写入失败（旧记忆没有被改动）' }
+      const created = r.note
+      const retired = r.retired
       return {
         id: created.id,
         retired,
@@ -439,7 +577,7 @@ export function registerTools(tools, deps) {
       const list = pairs.slice(0, limit)
 
       // 第二类检测：同主语 + 同属性 + 不同值，纯规则、不用模型。
-      // 这补的是向量抓不到的那类——「房租 3916」vs「房租 1800」余弦可能只有 0.7，
+      // 这补的是向量抓不到的那类——「房租 2200」vs「房租 1800」余弦可能只有 0.7，
       // 落在噪音区里出不来，但它们确实是同一个属性的两个值。
       let contra = null
       try {
@@ -636,6 +774,7 @@ export function registerTools(tools, deps) {
         }
         const r = acceptCandidate(id, env)
         if (!r) return { ok: false, summary: `接受失败：候选不存在或已处理过` }
+        if (r.ok === false) return { ok: false, summary: `接受失败：${r.error || '写入失败'}` }
         // update 分支返回 {note, replaced}，add 分支直接返回 note
         const note = r.note || r
         return {
@@ -672,8 +811,10 @@ export function registerTools(tools, deps) {
   reg({
     name: 'memo_export',
     description:
-      '把整个记忆本导出成一个可导入的备份文件（JSON，带校验）。\n' +
-      '和面板里的「导出成文本」不同：那个是给人读的，导不回来；这个能在另一台机器上原样恢复。\n' +
+      '把记忆导出成一个可导入的备份文件（JSON，带校验）。\n' +
+      '只包含 notes（全部记忆，含回收站/历史版本）与 edges（关系边）；config 仅作参考写入（已去掉 API Key），' +
+      '恢复时不会覆盖本机配置。\n' +
+      '和面板里的「导出成文本」不同：那个是给人读的，导不回来；这个能导回另一台机器恢复 notes/edges。\n' +
       '换设备、存档、或者改坏了之前留一手，都用它。',
     parameters: {
       type: 'object',
@@ -692,7 +833,7 @@ export function registerTools(tools, deps) {
         const out =
           String(args?.path || '').trim() ||
           path.join(exportDir(env), `memo-backup-${new Date().toISOString().slice(0, 10)}.json`)
-        const r = exportBackup(out)
+        const r = exportBackup(out, env)
         return {
           path: r.path,
           summary:
@@ -712,7 +853,7 @@ export function registerTools(tools, deps) {
     output: OUT,
     async execute() {
       const total = rebuildIndex(env)
-      const all = readNotes(env).filter((n) => !n.deleted)
+      const all = readNotes(env).filter((n) => !n.deleted && !n.supersededBy)
       const recent = all.slice(-12).reverse().map((n) => `- ${n.id} ${n.text.slice(0, 60)}`)
       const c = deps.config?.() || {}
       // 语义检索状态：用户最常问的就是「模型到底有没有在跑」，直接报出来。
@@ -722,7 +863,7 @@ export function registerTools(tools, deps) {
         : `语义检索：${sem.model} ${sem.dim} 维 · 已建库 ${sem.cached} 条${sem.cached < total ? '（有新记忆待补）' : ''}`
       return {
         total,
-        summary: `记忆本共 ${total} 条，存在 ${memoRoot(env)}\n自动注入：${c.autoInject ? '开' : '关'} · 每轮 ${c.recallLimit} 条 / ${c.injectBudget} 字 · 淡忘 ${c.expireDays || '不'}（设置：App 侧栏 → 插件 → 记忆本内核）\n${semLine}\n${recent.join('\n') || '（还空着）'}`,
+        summary: `记忆本共 ${total} 条，存在 ${memoRoot(env)}\n自动注入：${c.autoInject ? '开' : '关'} · 每轮 ${c.recallLimit} 条 / ${c.injectBudget} 字 · 淡忘 ${c.expireDays || '不'}（设置：记忆本面板 → 整理 → 全部设置）\n${semLine}\n${recent.join('\n') || '（还空着）'}`,
       }
     },
   })

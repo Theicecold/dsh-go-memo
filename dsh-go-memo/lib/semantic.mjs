@@ -15,12 +15,36 @@
 // 用二进制而不是 JSON：415 条 850KB，塞进 JSON 要 base64 膨胀 33%。
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { memoRoot, readNotes, noteIndexText, noteKind, noteTime } from './store.js'
 import { eventDate } from './cards.mjs'
 import { embedReady, embedTexts, cosineTopK } from './embed.mjs'
 
-const DIM = 512
-const MODEL_TAG = 'bge-small-zh-v1.5-q8'
+// 模型可换：DSH_MEMO_MODEL_DIR 指向 bge-base 等模型目录，维度从 config.json 读，
+// DSH_MEMO_MODEL_TAG 用来隔离不同模型的向量缓存（不设则默认小模型，保持旧缓存兼容）。
+function modelDir(env = process.env) {
+  const custom = env?.DSH_MEMO_MODEL_DIR ?? process.env.DSH_MEMO_MODEL_DIR
+  if (custom) return String(custom)
+  return path.join(memoRoot(env), 'models', 'bge-small-zh')
+}
+
+function modelDim(env = process.env) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(modelDir(env), 'config.json'), 'utf8'))
+    const dim = Number(cfg.hidden_size)
+    if (Number.isInteger(dim) && dim > 0) return dim
+  } catch {
+    /* 没有 config（还没装模型）就按小模型维度 */
+  }
+  return 512
+}
+
+function modelTag(env = process.env) {
+  const tag = env?.DSH_MEMO_MODEL_TAG ?? process.env.DSH_MEMO_MODEL_TAG
+  if (tag) return String(tag)
+  if (env?.DSH_MEMO_MODEL_DIR || process.env.DSH_MEMO_MODEL_DIR) return `custom:${path.basename(modelDir(env))}`
+  return 'bge-small-zh-v1.5-q8'
+}
 // 余弦门槛：bge 对真正相关的短句通常给 0.5~0.79，无关的落在 0.35~0.48。
 // 0.50 是分界，宁可少给几条也不塞无关的——这层是用来消噪的，不是用来凑数的。
 const DEFAULT_MIN_COS = 0.5
@@ -31,7 +55,7 @@ function cachePaths(env) {
 }
 
 /** 32 位 FNV-1a：只要内容变了指纹就变，用来判断缓存是否还有效。 */
-function fingerprint(text) {
+export function fingerprint(text) {
   let h = 0x811c9dc5
   for (let i = 0; i < text.length; i += 1) {
     h ^= text.charCodeAt(i)
@@ -40,65 +64,137 @@ function fingerprint(text) {
   return (h >>> 0).toString(36)
 }
 
+/** 缓存二进制内容的 sha256：meta 里记一份，load 时对不上就整份丢弃。 */
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+function fsyncDirBestEffort(dir) {
+  let fd = -1
+  try {
+    fd = fs.openSync(dir, 'r')
+    fs.fsyncSync(fd)
+  } catch {
+    /* 手机 proot 下目录 fsync 可能不支持，尽力而为 */
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function writeFileDurable(file, data) {
+  const fd = fs.openSync(file, 'w')
+  try {
+    fs.writeSync(fd, data)
+    try {
+      fs.fsyncSync(fd)
+    } catch {
+      /* 不支持 fsync 的文件系统退回普通写 */
+    }
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 // 内存缓存：向量文件按「mtime + 大小」做键，文件没变就直接复用上次解析的结果。
 //
 // 为什么必须加：原实现每次查询都把整个 embeddings.bin 读一遍、逐条 slice 建 Map。
 // 415 条时 1.8ms 无所谓，但实测 1 万条要 70.9ms、3 万条 166ms —— 这个固定开销
 // 会盖过所有别的优化。文件不变就没有重新解析的理由。
+// 键里同时带 meta 的 mtime/大小：bin 没变但 meta 被重写（条目哈希/偏移变了）时也必须重读。
 let memoCache = { key: '', data: null }
 
-function loadCache(env) {
-  const { bin, meta } = cachePaths(env)
+function cacheFileKey(bin, meta) {
   try {
-    const st = fs.statSync(bin)
-    const key = `${st.mtimeMs}:${st.size}:${path.dirname(bin)}`
-    if (memoCache.key === key && memoCache.data) return memoCache.data
+    const sb = fs.statSync(bin)
+    const sm = fs.statSync(meta)
+    return `${path.dirname(bin)}:${sb.mtimeMs}:${sb.size}:${sm.mtimeMs}:${sm.size}`
   } catch {
-    return { entries: {}, vecs: new Map() }
-  }
-  try {
-    const m = JSON.parse(fs.readFileSync(meta, 'utf8'))
-    if (!m || m.dim !== DIM || m.model !== MODEL_TAG) return { entries: {}, vecs: new Map() }
-    const buf = fs.readFileSync(bin)
-    const vecs = new Map()
-    for (const [id, e] of Object.entries(m.entries || {})) {
-      const off = Number(e.off)
-      if (!Number.isFinite(off) || off + DIM * 4 > buf.length) continue
-      vecs.set(id, new Float32Array(buf.buffer, buf.byteOffset + off, DIM).slice())
-    }
-    const result = { entries: m.entries || {}, vecs }
-    try {
-      const st = fs.statSync(bin)
-      memoCache = { key: `${st.mtimeMs}:${st.size}:${path.dirname(bin)}`, data: result }
-    } catch {
-      /* 拿不到 mtime 就不缓存，下次重读 */
-    }
-    return result
-  } catch {
-    return { entries: {}, vecs: new Map() }
+    return ''
   }
 }
 
-function saveCache(env, items) {
+const emptyCache = () => ({ entries: {}, vecs: new Map() })
+
+/**
+ * 读缓存并做内容校验。meta 必须记录 bin 的 sha256 与长度；缺字段、长度不符、
+ * 哈希不符都视为缓存无效（返回空），宁可重算也不能把错位的向量当成有效。
+ * 导出让测试可以模拟损坏/陈旧缓存，不依赖真实模型。
+ */
+export function loadCache(env) {
+  const { bin, meta } = cachePaths(env)
+  const key = cacheFileKey(bin, meta)
+  if (!key) return emptyCache()
+  if (memoCache.key === key && memoCache.data) return memoCache.data
+  const dim = modelDim(env)
+  const tag = modelTag(env)
+  try {
+    const m = JSON.parse(fs.readFileSync(meta, 'utf8'))
+    if (!m || m.dim !== dim || m.model !== tag) return emptyCache()
+    const buf = fs.readFileSync(bin)
+    // 内容校验：meta 里的 sha256/长度必须和磁盘上的 bin 完全一致。
+    // 旧版 meta 没有这两个字段 → 无法验证 → 丢弃重算（不会错配）。
+    const wantSize = Number(m.binSize ?? m.size)
+    const wantHash = String(m.binHash ?? m.sha256 ?? '')
+    if (!wantHash || !Number.isFinite(wantSize) || wantSize !== buf.length || wantHash !== sha256(buf)) {
+      return emptyCache()
+    }
+    const vecs = new Map()
+    for (const [id, e] of Object.entries(m.entries || {})) {
+      const off = Number(e?.off)
+      if (!Number.isFinite(off) || off < 0 || off + dim * 4 > buf.length) continue
+      vecs.set(id, new Float32Array(buf.buffer, buf.byteOffset + off, dim).slice())
+    }
+    const result = { entries: m.entries || {}, vecs }
+    // 读完再取一次键：读的过程中文件若被改写，键会变，下次自然重读。
+    const after = cacheFileKey(bin, meta)
+    if (after) memoCache = { key: after, data: result }
+    return result
+  } catch {
+    return emptyCache()
+  }
+}
+
+export function saveCache(env, items) {
   // items: [{ id, h, vec }]。全量重写——850KB 落盘比维护增量偏移可靠得多。
   const { dir, bin, meta } = cachePaths(env)
+  const dim = modelDim(env)
+  const tag = modelTag(env)
+  const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  const tmpBin = `${bin}.tmp.${nonce}`
+  const tmpMeta = `${meta}.tmp.${nonce}`
   try {
     fs.mkdirSync(dir, { recursive: true })
     const entries = {}
-    const buf = Buffer.alloc(items.length * DIM * 4)
+    const buf = Buffer.alloc(items.length * dim * 4)
     items.forEach((it, i) => {
-      Buffer.from(it.vec.buffer, it.vec.byteOffset, DIM * 4).copy(buf, i * DIM * 4)
-      entries[it.id] = { h: it.h, off: i * DIM * 4 }
+      Buffer.from(it.vec.buffer, it.vec.byteOffset, dim * 4).copy(buf, i * dim * 4)
+      entries[it.id] = { h: it.h, off: i * dim * 4 }
     })
-    const tmpBin = `${bin}.tmp`
-    const tmpMeta = `${meta}.tmp`
-    fs.writeFileSync(tmpBin, buf)
-    fs.writeFileSync(tmpMeta, JSON.stringify({ dim: DIM, model: MODEL_TAG, entries }) + '\n')
+    const payload = { dim, model: tag, entries, binSize: buf.length, binHash: sha256(buf) }
+    // 先写临时文件并 fsync，再按「bin → meta」顺序 rename。
+    // meta 最后换：它带着 bin 的 hash/长度，断电在两次 rename 之间时
+    // 新 bin 配旧 meta 校验不过 → loadCache 丢弃重算，不会出现向量错位。
+    writeFileDurable(tmpBin, buf)
+    writeFileDurable(tmpMeta, JSON.stringify(payload) + '\n')
     fs.renameSync(tmpBin, bin)
     fs.renameSync(tmpMeta, meta)
+    fsyncDirBestEffort(dir)
     memoCache = { key: '', data: null } // 文件变了，内存缓存作废
     return true
   } catch {
+    for (const f of [tmpBin, tmpMeta]) {
+      try {
+        fs.unlinkSync(f)
+      } catch {
+        /* 临时文件可能已经 rename 走 / 本来就没写出来 */
+      }
+    }
     return false // 缓存写不进去不算错，下次重算就是了
   }
 }
@@ -145,6 +241,24 @@ export async function recallSemantic(query, env = process.env, limit = 4, option
     }
   }
 
+  // 先只看缓存里是否已经有失效条目（删除/取代/改标签）。即使本次没有缺失向量，
+  // 也要把旧条目剪掉；否则删除一条后缓存永远比有效条数多一条，memo_doctor 会一直报错。
+  let liveIds = null
+  try {
+    liveIds = new Set(readNotes(env).filter((n) => !n.deleted && !n.supersededBy).map((n) => n.id))
+  } catch {
+    liveIds = null // 拿不到就不剪，宁可胖一点也别误删
+  }
+  let cacheDirty = missing.length > 0
+  if (liveIds) {
+    for (const id of Object.keys(entries)) {
+      if (!liveIds.has(id)) {
+        cacheDirty = true
+        break
+      }
+    }
+  }
+
   if (missing.length > 0) {
     // 必须分批。sidecar 单次请求默认 5 秒超时，而 374 条流水一次编完要 9 秒左右
     // —— 实测就是在这里整层降级，event 池永远拿不到结果。
@@ -158,16 +272,12 @@ export async function recallSemantic(query, env = process.env, limit = 4, option
       if (!fresh || fresh.length !== chunk.length) return null // 编码失败：整层降级，别用残缺向量凑
       chunk.forEach((m, j) => items.push({ id: m.id, h: m.h, vec: fresh[j] }))
     }
+  }
+  if (cacheDirty) {
     // 保存时要把**旧缓存一起带上**。只存本次池子的向量会互相覆盖：
     // fact 池写完 41 条、event 池再写 374 条，回头 fact 池就找不到自己了（实测命中过一次）。
     // 只保留仍然有效的记忆的向量。回收站里的条目不清掉的话，缓存会一直长胖
     // （实测蒸馏一次就从 415 涨到 468，多出来的全是已作废条目）。
-    let liveIds = null
-    try {
-      liveIds = new Set(readNotes(env).filter((n) => !n.deleted && !n.supersededBy).map((n) => n.id))
-    } catch {
-      liveIds = null // 拿不到就不剪，宁可胖一点也别误删
-    }
     const merged = new Map()
     for (const [id, e] of Object.entries(entries)) {
       if (liveIds && !liveIds.has(id)) continue
@@ -217,7 +327,7 @@ export async function recallSemantic(query, env = process.env, limit = 4, option
       }
     }
     // 时间：一年以上的旧事轻微降权（0.95），只影响并列时的先后
-    const days = (now - Number(note.ts || now)) / 86400000
+    const days = (now - Number(note.eTs || note.ts || now)) / 86400000
     const ageFactor = days > 365 ? 0.95 : 1
     return { note, cos: t.score, score: (t.score + bonus) * ageFactor, why }
   })
@@ -229,8 +339,7 @@ export async function recallSemantic(query, env = process.env, limit = 4, option
   const TIME_CUE = /上次|最近|最后一次|上回|那一次|那次|昨天|前天|这几天|多久没/
   const wantsRecent = TIME_CUE.test(q)
   const tsOf = (note) => {
-    const d = eventDate(note.text)
-    return d || Number(note.ts || 0)
+    return Number(note.eTs || 0) || eventDate(note.text) || Number(note.ts || 0)
   }
   const kept = ranked.filter((r) => r.cos >= minCos)
   if (wantsRecent && kept.length > 1) {
@@ -262,13 +371,41 @@ export function dropSemanticCache(env = process.env) {
 export function semanticStatus(env = process.env) {
   const ready = embedReady(env)
   let cached = 0
+  let stale = 0
   try {
-    const m = JSON.parse(fs.readFileSync(cachePaths(env).meta, 'utf8'))
-    cached = Object.keys(m.entries || {}).length
+    // 走 loadCache：bin 内容校验不过的缓存不算数（cached=0，也不报 stale）
+    const { entries, vecs } = loadCache(env)
+    let live = null
+    try {
+      live = new Map(
+        readNotes(env)
+          .filter((n) => !n.deleted && !n.supersededBy)
+          .map((n) => [n.id, fingerprint(noteIndexText(n))]),
+      )
+    } catch {
+      live = null
+    }
+    for (const [id, e] of Object.entries(entries)) {
+      if (!vecs.has(id)) {
+        stale += 1
+        continue
+      }
+      if (!live) {
+        cached += 1
+        continue
+      }
+      // 不在有效条目里（回收站/已取代）或文本/标签/别名变了（指纹对不上）→ 陈旧
+      if (!live.has(id) || String(e?.h || '') !== live.get(id)) {
+        stale += 1
+        continue
+      }
+      cached += 1
+    }
   } catch {
     cached = 0
+    stale = 0
   }
-  return { ready, cached, dim: DIM, model: MODEL_TAG }
+  return { ready, cached, stale, dim: modelDim(env), model: modelTag(env) }
 }
 /**
  * 给异步召回加个截止时间。
@@ -324,29 +461,34 @@ export async function routePool(query, env = process.env, options = {}) {
   const { entries, vecs } = loadCache(env)
   if (vecs.size === 0) return null
 
-  const notes = readNotes(env).filter((n) => !n.deleted)
+  const notes = readNotes(env).filter((n) => !n.deleted && !n.supersededBy)
   const groups = { fact: [], event: [] }
   for (const n of notes) {
     const v = vecs.get(n.id)
-    if (v) groups[noteKind(n)].push(v)
+    if (!v) continue
+    // 陈旧向量（正文/标签/别名已改）不参与池中心，免得旧向量把路由带偏
+    if (entries[n.id]?.h !== fingerprint(noteIndexText(n))) continue
+    groups[noteKind(n)].push(v)
   }
   if (groups.fact.length < 3 || groups.event.length < 3) return null
 
   const centroid = (list) => {
-    const c = new Float32Array(DIM)
-    for (const v of list) for (let i = 0; i < DIM; i += 1) c[i] += v[i]
+    const dim = Number(list[0]?.length) || modelDim(env)
+    const c = new Float32Array(dim)
+    for (const v of list) for (let i = 0; i < dim; i += 1) c[i] += v[i]
     let norm = 0
-    for (let i = 0; i < DIM; i += 1) {
+    for (let i = 0; i < dim; i += 1) {
       c[i] /= list.length
       norm += c[i] * c[i]
     }
     norm = Math.sqrt(norm) || 1
-    for (let i = 0; i < DIM; i += 1) c[i] /= norm
+    for (let i = 0; i < dim; i += 1) c[i] /= norm
     return c
   }
   const dot = (a, b) => {
     let s = 0
-    for (let i = 0; i < DIM; i += 1) s += a[i] * b[i]
+    const dim = Number(a?.length || 0) || modelDim(env)
+    for (let i = 0; i < dim; i += 1) s += a[i] * b[i]
     return s
   }
 
@@ -375,9 +517,9 @@ export async function routePool(query, env = process.env, options = {}) {
  * 只报高置信度那档（余弦 ≥ 0.90）。实测把阈值放到 0.72 会出 2000+ 对，
  * 绝大多数是「同一话题的两件真事」（「天冷了让她多穿」vs「她说冷我催她寄衣服」），
  * 噪音比信号多两个数量级。0.90 以上实测只有 3 对，而且其中一对是真矛盾：
- * 「第一次见面是 2026-04-10」vs「2026-07-04 第一次见面那天」。
+ * 「第一次见面是 2026-01-02」vs「2026-03-04 第一次见面那天」。
  *
- * 判断不了「语义冲突」（比如「她学校在青山」vs「在白鹭」余弦只有 0.7 左右），
+ * 判断不了「语义冲突」（比如「她学校在甲城」vs「在乙湖」余弦只有 0.7 左右），
  * 那类只能靠人扫。这个函数的价值是「确定的重复」和「措辞几乎一样的矛盾」。
  */
 export async function findSimilarPairs(env = process.env, options = {}) {
@@ -389,15 +531,19 @@ export async function findSimilarPairs(env = process.env, options = {}) {
   const items = []
   for (const n of notes) {
     const v = cache.vecs.get(n.id)
-    if (v) items.push({ note: n, v })
+    if (!v) continue
+    // 同一个口径：指纹对不上的旧向量不能拿来算「近重复」，不然改过的条目会跟旧文本配对
+    if (cache.entries[n.id]?.h !== fingerprint(noteIndexText(n))) continue
+    items.push({ note: n, v })
   }
   const pairs = []
+  const dim = modelDim(env)
   for (let i = 0; i < items.length; i += 1) {
     for (let j = i + 1; j < items.length; j += 1) {
       let s = 0
       const a = items[i].v
       const b = items[j].v
-      for (let k = 0; k < DIM; k += 1) s += a[k] * b[k]
+      for (let k = 0; k < dim; k += 1) s += a[k] * b[k]
       if (s < minCos) continue
       // 时间闸门：相隔超过 3 天且不是几乎逐字相同，就不算「重复」。
       // 实测误报：10-01「又见了一次」vs 07-04「那次见面，她出来接我」余弦 91%，

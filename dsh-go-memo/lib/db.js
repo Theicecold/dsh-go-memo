@@ -84,17 +84,21 @@ export function ensureTopics(env) {
 
 const dbPath = (env) => memoFile('index.sqlite', env)
 const edgesPath = (env) => memoFile('edges.jsonl', env)
+const SCHEMA_VERSION = '2'
 
 function openDb(env) {
   fs.mkdirSync(memoRoot(env), { recursive: true })
   const db = new DatabaseSync(dbPath(env))
   db.exec(`
-    create table if not exists notes(id text primary key, ts integer, text text, tags text, aliases text, deleted integer);
+    create table if not exists notes(id text primary key, ts integer, text text, tags text, aliases text, deleted integer, superseded integer default 0);
     create table if not exists note_topic(note_id text, topic text, grp text);
     create table if not exists edges(src text, dst text, rel text, note text);
     create table if not exists meta(k text primary key, v text);
     create virtual table if not exists fts using fts5(id unindexed, tok, tokenize='unicode61');
   `)
+  // 老库升级：index.sqlite 是可重建缓存，缺列就补上，不必删库。
+  const cols = db.prepare('pragma table_info(notes)').all().map((c) => c.name)
+  if (!cols.includes('superseded')) db.exec('alter table notes add column superseded integer default 0')
   return db
 }
 
@@ -133,17 +137,18 @@ export function rebuild(env, { force = false } = {}) {
   try {
     const want = stamp(env)
     const got = db.prepare('select v from meta where k = ?').get('stamp')?.v
-    if (!force && got === want) return { rebuilt: false }
+    const schema = db.prepare('select v from meta where k = ?').get('schema')?.v
+    if (!force && got === want && schema === SCHEMA_VERSION) return { rebuilt: false }
 
     db.exec('delete from notes; delete from note_topic; delete from edges; delete from fts;')
-    const insNote = db.prepare('insert into notes(id, ts, text, tags, aliases, deleted) values (?, ?, ?, ?, ?, ?)')
+    const insNote = db.prepare('insert into notes(id, ts, text, tags, aliases, deleted, superseded) values (?, ?, ?, ?, ?, ?, ?)')
     const insFts = db.prepare('insert into fts(id, tok) values (?, ?)')
     const insTopic = db.prepare('insert into note_topic(note_id, topic, grp) values (?, ?, ?)')
 
     let count = 0
     db.exec('begin')
     for (const note of readNotes(env)) {
-      insNote.run(note.id, Number(note.ts) || 0, note.text || '', (note.tags || []).join(','), (note.aliases || []).join(' '), note.deleted ? 1 : 0)
+      insNote.run(note.id, Number(note.ts) || 0, note.text || '', (note.tags || []).join(','), (note.aliases || []).join(' '), note.deleted ? 1 : 0, note.supersededBy ? 1 : 0)
       insFts.run(note.id, [...tokens(`${note.text} ${(note.tags || []).join(' ')} ${(note.aliases || []).join(' ')}`)].join(' '))
       const t = topicOf(note, topics.topics)
       if (t) insTopic.run(note.id, t.id, groupOf(note.text || '', t.groups))
@@ -168,6 +173,7 @@ export function rebuild(env, { force = false } = {}) {
     }
     db.exec('commit')
     db.prepare('insert or replace into meta(k, v) values (?, ?)').run('stamp', want)
+    db.prepare('insert or replace into meta(k, v) values (?, ?)').run('schema', SCHEMA_VERSION)
     return { rebuilt: true, notes: count, edges: edgeCount }
   } finally {
     db.close()
@@ -183,7 +189,7 @@ export function catalog(env) {
     const rows = db.prepare(`
       select t.topic as id, count(*) as n, max(o.ts) as last
       from note_topic t join notes o on o.id = t.note_id
-      where o.deleted = 0 group by t.topic order by n desc
+      where o.deleted = 0 and o.superseded = 0 group by t.topic order by n desc
     `).all()
     const byId = new Map(topics.topics.map((t) => [t.id, t]))
     return rows.map((r) => ({
@@ -205,7 +211,7 @@ export function topicPack(topicId, env, budget = 700) {
     const rows = db.prepare(`
       select o.id, o.ts, o.text, o.tags, t.grp
       from note_topic t join notes o on o.id = t.note_id
-      where t.topic = ? and o.deleted = 0
+      where t.topic = ? and o.deleted = 0 and o.superseded = 0
       order by t.grp, o.ts desc
     `).all(topicId)
     if (rows.length === 0) return null
@@ -243,7 +249,7 @@ export function searchFts(query, env, limit = 5) {
     return db.prepare(`
       select o.id, o.ts, o.text, bm25(fts) as score
       from fts join notes o on o.id = fts.id
-      where fts match ? and o.deleted = 0
+      where fts match ? and o.deleted = 0 and o.superseded = 0
       order by score limit ?
     `).all(match, limit)
   } catch {

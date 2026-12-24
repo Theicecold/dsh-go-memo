@@ -3,21 +3,21 @@
 // 为什么必须有这一层：
 //   semantic.mjs 的 findSimilarPairs 只报余弦 ≥0.90 的「措辞几乎一样」。而真正要命的
 //   矛盾长这样：
-//     · 「她住在青山区」vs「学校在白鹭区」—— 余弦 0.7 上下，落在噪音区，永远报不出来
-//     · 「房租 3916」 vs 「房租 1800」 —— 数字一变，余弦反而掉下去
+//     · 「她住在甲城区」vs「学校在乙湖区」—— 余弦 0.7 上下，落在噪音区，永远报不出来
+//     · 「房租 2200」 vs 「房租 1800」 —— 数字一变，余弦反而掉下去
 //   向量模型对「同一个属性、不同取值」几乎没有分辨力：它编码的是话题，不是槽位。
 //   这类问题只能靠结构，不能靠相似度。
 //
 // 做法：
 //   ① 先从**全部记忆**里建一份地名词典（见 buildGazetteer）。中文没分词，但地名有
 //      「区/县/市/省/镇/村」这种后缀，先按后缀收；再把「在/到/去/回 + 2~3 字」
-//      在语料里出现 ≥2 次的词也收进来（杭州、云州这类光杆地名）。**不写死任何具体地名**，
+//      在语料里出现 ≥2 次的词也收进来（杭州、示例这类光杆地名）。**不写死任何具体地名**，
 //      换一个人的记忆本照样能用。
 //   ② 把正文切成小句（小句边界是标点，稳定），在小句里找「属性锚词」
 //      （房租/工资/生日/住在/在…上学/老家），锚词后面的就是「值」。
-//   ③ 主语取锚词前面最近的人称代词（她/我/YG），拿不到就用整条的主语。
+//   ③ 主语取锚词前面最近的人称代词（她/我/用户），拿不到就用整条的主语。
 //   ④ 同一 (主语, 属性) 下出现**不同**的值 → 候选矛盾。
-//   ⑤ 一条记忆里自己就有多个值（「城市时间线：2 月云州…10 月杭州」）→ 不算矛盾，
+//   ⑤ 一条记忆里自己就有多个值（「城市时间线：2 月示例…10 月杭州」）→ 不算矛盾，
 //      单独归到 timeline，因为那是时间线，不是冲突。
 //
 // 关键教训（第一版写出来 56 对全是误报）：不能拿「在 + 后面几个汉字」直接当地名 ——
@@ -38,18 +38,20 @@ const NOT_PLACE = new Set([
   '外面', '前面', '后面', '里面', '底下', '上面', '下面', '手上', '身上', '嘴上',
 ])
 
-// 含这些功能字的候选一律不是地名（「她的雷区」「时用超市」「台芒下市」都是这么来的）
+// 含这些功能字的候选一律不是地名（「某人的禁区」「时用超市」「台芒下市」都是这么来的）
 const FUNC_CHARS = /[的了是在我她你他它们这那跟就都也还时用要会不能上下大小多个些把被给让没很太么呢吧啊地裡里]/
-const PLACE_SUFFIX = /(?:区|县|市|省|镇|村|州)$/
+const FUNC_WORD = /^[的了是在我她你他它们这那跟就都也还时用要会不能上下大小多个些把被给让没很太么呢吧啊地裡里]+$/
+// 注意：州 是城市名的一部分，规范化时不能剥掉（杭州 不能变成 杭）。
+const PLACE_SUFFIX = /(?:区|县|市|省|镇|村)$/
 const FUNC_CHARS_G = /^[的了是在我她你他它们这那跟就都也还时用要会不能上下大小多个些把被给让没很太么呢吧啊地裡里]+/g
-// 光杆地名后面接这些词才算地名（「在杭州上班」「到青山站」）；「去上班」不算
+// 光杆地名后面接这些词才算地名（「在杭州上班」「到甲城站」）；「去上班」不算
 const PLACE_FOLLOWER = /^(?:站|南站|东站|市|区|这边|那边|出差|上班|上学|读书|生活|工作|老家|玩|住)/
 const CLAUSE_SPLIT = /[，。；;！？!?\n、（）()「」“”"]+/
 
 /**
  * 地名词典。两种来源：
- *   A. 带行政后缀的（青山区→青山、白鹭区→白鹭、云州市→云州）
- *   B. 「在/到/去/回/住 + 2~3 字」在语料里出现 ≥2 次的词（杭州、云州这种光杆写法）
+ *   A. 带行政后缀的（甲城区→甲城、乙湖区→乙湖、示例市→示例）
+ *   B. 「在/到/去/回/住 + 2~3 字」在语料里出现 ≥2 次的词（杭州、示例这种光杆写法）
  * 全是数据里长出来的，没有写死任何一个地名。
  */
 export function buildGazetteer(texts) {
@@ -57,22 +59,24 @@ export function buildGazetteer(texts) {
   const bareCount = new Map()
   for (const t of texts) {
     const s = String(t || '')
-    for (const m of s.matchAll(/([\u4e00-\u9fff]{1,3}?)(区|县|市|省|镇|村)/g)) {
-      const raw = m[1] + m[2]
-      if (FUNC_CHARS.test(m[1])) continue
-      if (NOT_PLACE.has(m[1])) continue
+    for (const m of s.matchAll(/([\u4e00-\u9fff]{1,3}?)(区|县|市|省|镇|村|州)/g)) {
+      const name = m[1].replace(FUNC_CHARS_G, '')
+      if (name.length < 2) continue
+      if (NOT_PLACE.has(name)) continue
+      const raw = name + m[2]
       suffixCount.set(raw, (suffixCount.get(raw) || 0) + 1)
     }
-    for (const m of s.matchAll(/(?:住在|住|人在|定居在?|搬去|搬回|在|到|去|回)([\u4e00-\u9fff]{2,3})/g)) {
-      // 2 字、3 字都试一遍：正则贪婪取 3 字会把「杭州上班」切成「杭州上」，
-      // 后半截的跟随词就看不到了（实测就是这里漏掉了杭州）。
-      for (const v of [m[1].slice(0, 2), m[1].slice(0, 3)]) {
-        if (v.length < 2 || NOT_PLACE.has(v) || FUNC_CHARS.test(v)) continue
-        const rest = s.slice(m.index + m[0].length - (m[1].length - v.length))
-        if (PLACE_FOLLOWER.test(rest)) bareCount.set(v, (bareCount.get(v) || 0) + 2)
+    for (const m of s.matchAll(/(?:住在|住|人在|定居在?|搬去|搬回|在|到|去|回)([\u4e00-\u9fff]{2,4})/g)) {
+      // 从锚词后取 2~4 字，再挑 2/3 字前缀；“在杭州上班”要能把 杭州 留下，
+      // 同时别把跟随的“上班”也算进地名候选。
+      const cap = m[1]
+      for (const len of [2, 3]) {
+        if (cap.length < len) continue
+        const v = cap.slice(0, len)
+        if (NOT_PLACE.has(v) || FUNC_WORD.test(v)) continue
+        const rest = cap.slice(len) + s.slice(m.index + m[0].length)
+        bareCount.set(v, (bareCount.get(v) || 0) + (PLACE_FOLLOWER.test(rest) ? 2 : 1))
       }
-      const v = m[1]
-      if (!NOT_PLACE.has(v) && !FUNC_CHARS.test(v)) bareCount.set(v, bareCount.get(v) || 0)
     }
   }
   const places = new Set()
@@ -83,15 +87,12 @@ export function buildGazetteer(texts) {
     if (c < minCount) continue
     places.add(raw)
     const v = raw.replace(PLACE_SUFFIX, '')
-    if (v.length >= 2) places.add(v)
+    // 州结尾本身就是城市名的一部分，不把 杭州 剥成 杭；只有三字州名可以保留前两字。
+    if (v.length >= 2 && (!raw.endsWith('州') || raw.length > 2)) places.add(v)
   }
   // 光杆地名：要么出现在「地名 + 站/这边/上班…」这种组合里 ≥1 次，要么自己复现 ≥3 次
   for (const [v, c] of bareCount) {
     if (c >= 2 || (suffixCount.has(v) && c >= 1)) places.add(v)
-  }
-  for (const raw of suffixCount.keys()) {
-    const v = raw.replace(PLACE_SUFFIX, '')
-    if (v.length >= 2 && bareCount.has(v)) places.add(v)
   }
   return places
 }
@@ -99,12 +100,12 @@ export function buildGazetteer(texts) {
 /** 属性规则：锚词 → 取值方式。 */
 const ATTRS = [
   { attr: '房租', kind: 'num', re: /房租|租金|月租|签下的房子|租的房/g, after: /[^\d]{0,14}(\d{2,6})/ },
-  // 「签下房子：本来以为 1800，诚心要、当天签就 1550 拿下」——正文里没有「房租」两个字，
+  // 「签下房子：本来以为 1800，诚心要、当天签就 1850 拿下」——正文里没有「房租」两个字，
   // 但它就是房租。这类只能靠「房子 + 金额」这种组合认。
   { attr: '房租', kind: 'num', re: /房子|租房/g, after: /[^\d]{0,14}(\d{3,6})/ },
   { attr: '工资', kind: 'num', re: /工资|月薪|薪资|薪水|到手/g, after: /[^\d]{0,12}(\d{3,6})/ },
-  { attr: '生日', kind: 'date', re: /生日|出生/g, after: /[^\d]{0,8}(\d{1,2}\s*[-月]\s*\d{1,2}\s*[日号]?)/ },
-  { attr: '年龄', kind: 'num', re: /年龄|岁数/g, after: /[^\d]{0,6}(\d{1,2})\s*(?:岁|周岁)?/ },
+  { attr: '生日', kind: 'date', re: /生日|出生/g },
+  { attr: '年龄', kind: 'num', re: /年龄|岁数/g },
   { attr: '居住地', kind: 'place', re: /住在|住|人在|定居|待在|搬去|搬回/g },
   { attr: '学校', kind: 'place', re: /学校在|学校|上学|走读|就读/g },
   { attr: '老家', kind: 'place', re: /老家|家乡|故乡/g },
@@ -121,15 +122,15 @@ function pronounRules() {
   const person = names.length ? names.map(escape).join('|') : '她'
   return [
     [new RegExp(`(${person}|她)`, 'g'), '她'],
-    [/YG|用户|我(?!们)/g, '我'],
+    [/Theicecold|用户|我(?!们)/g, '我'],
   ]
 }
 
 /**
  * 主语：从锚词位置**往前**在整条记忆里找最近的人称代词。
  *
- * 为什么不能只看小句：实测「我到新城市（高铁站很繁华），房租 3916；她一直在猜我工资」
- * 里小句是「房租 3916」，只看小句找不到主语，退化成「整条里出现她 → 她」，
+ * 为什么不能只看小句：实测「我到新城市（高铁站很繁华），房租 2200；她一直在猜我工资」
+ * 里小句是「房租 2200」，只看小句找不到主语，退化成「整条里出现她 → 她」，
  * 于是我的房租被记成了她的房租。往前看整条就对了。
  */
 const OBJECT_MARK = new Set(['跟', '和', '对', '给', '让', '被', '与', '替', '向', '把', '找', '问', '告诉'])
@@ -151,7 +152,7 @@ function subjectOf(whole, at) {
     if (prev && OBJECT_MARK.has(prev)) continue
     return f.name
   }
-  // 前面没有人称：往后找第一个（「房租 3916；她一直在猜」这种）
+  // 前面没有人称：往后找第一个（「房租 2200；她一直在猜」这种）
   let first = null
   for (const [re, name] of pronounRules()) {
     re.lastIndex = 0
@@ -164,14 +165,14 @@ function subjectOf(whole, at) {
 /** 只认词典里认识的地名。认不出就返回空 —— 宁可不抽，也不瞎抽。 */
 function placeOf(clause, at, gaz) {
   const tail = clause.slice(at)
-  // 惰性匹配很关键：贪婪的 {2,3} 会把「在白鹭区」的「在」一起吃进去，
-  // 于是「学校在白鹭区：云州市…」抽出来的是后面的云州市，而不是紧挨着的白鹭区。
-  // 在同一小句里可能有多个地名（「住在云州市青山区」有云州、青山两个），
+  // 惰性匹配很关键：贪婪的 {2,3} 会把「在乙湖区」的「在」一起吃进去，
+  // 于是「学校在乙湖区：示例市…」抽出来的是后面的示例市，而不是紧挨着的乙湖区。
+  // 在同一小句里可能有多个地名（「住在示例市甲城区」有示例、甲城两个），
   // 取**最具体**的那个：区/县/镇/村 > 市/省 > 光杆地名。
   const cands = []
-  for (const m of tail.matchAll(/([\u4e00-\u9fff]{1,3}?)(区|县|市|省|镇|村)/g)) {
-    // 把「在白鹭区」前面的功能字剥掉再判断：直接跳过整段匹配会连「白鹭区」一起吃掉，
-    // 然后抽到后面那句「云州市…」——实测就是这么把学校地点记成云州的。
+  for (const m of tail.matchAll(/([\u4e00-\u9fff]{1,3}?)(区|县|市|省|镇|村|州)/g)) {
+    // 把「在乙湖区」前面的功能字剥掉再判断：直接跳过整段匹配会连「乙湖区」一起吃掉，
+    // 然后抽到后面那句「示例市…」——实测就是这么把学校地点记成示例的。
     const name = m[1].replace(FUNC_CHARS_G, '')
     if (name.length < 2) continue
     const raw = name + m[2]
@@ -183,18 +184,44 @@ function placeOf(clause, at, gaz) {
     cands.sort((a, b) => b.rank - a.rank)
     return cands[0].hit
   }
-  for (const m of tail.matchAll(/([\u4e00-\u9fff]{2,3})/g)) {
-    if (gaz.has(m[1])) return m[1]
+  // 光杆地名（武汉、上海）：不再按 2~3 字硬切（“住在武”+“汉”会永远错过），
+  // 而是在词典里找最靠前、同位置最长的命中。
+  let best = ''
+  let bestAt = Infinity
+  for (const name of gaz) {
+    if (name.length < 2) continue
+    const idx = tail.indexOf(name)
+    if (idx < 0) continue
+    if (idx < bestAt || (idx === bestAt && name.length > best.length)) {
+      best = name
+      bestAt = idx
+    }
   }
+  if (best) return best
   return ''
 }
 
 const normalizePlace = (v) => String(v || '').replace(PLACE_SUFFIX, '')
 
-/** 「7 月 12 号」「7-12」「7月12日」归一成 7-12，否则同一个生日会被当成两个值。 */
+/** 「7 月 12 号」「1-2」「7月12日」归一成 1-2，否则同一个生日会被当成两个值。 */
 function normalizeDate(v) {
   const m = String(v || '').match(/(\d{1,2})\s*[-月]\s*(\d{1,2})/)
   return m ? `${Number(m[1])}-${Number(m[2])}` : String(v || '').trim()
+}
+
+/** 从锚词后面挑一个像金额的数字：跳过年份、面积、首付/月供。 */
+function amountAfter(clause, from) {
+  const seg = clause.slice(from, from + 30)
+  for (const m of seg.matchAll(/\d{2,6}/g)) {
+    const n = m[0]
+    const before = seg.slice(Math.max(0, m.index - 4), m.index)
+    const after = seg.slice(m.index + n.length, m.index + n.length + 4)
+    if (/^(?:19|20)\d{2}$/.test(n) && /^\s*年/.test(after)) continue
+    if (/^\s*(?:年|个月|平|平方米|㎡|平米)/.test(after)) continue
+    if (/(?:首付|首期|月供|贷款|面积|平)/.test(before)) continue
+    return n
+  }
+  return ''
 }
 
 /**
@@ -203,6 +230,7 @@ function normalizeDate(v) {
  */
 export function extractSlots(text, gaz = null) {
   const out = []
+  const seen = new Set()
   const whole = String(text || '')
   const dict = gaz || buildGazetteer([whole])
   const spans = []
@@ -229,25 +257,40 @@ export function extractSlots(text, gaz = null) {
       if (rule.kind === 'place') {
         value = placeOf(c, hit.index, dict)
       } else {
-        const m = c.slice(hit.index).match(rule.after)
-        if (m) value = m[1].replace(/\s+/g, '')
+        const tail = c.slice(hit.index + hit[0].length)
+        if (rule.kind === 'date') {
+          const m = tail.match(/^\s*(?:是|在|为|：|:){0,4}\s*((?:\d{4}\s*年\s*)?\d{1,2}\s*[-月]\s*\d{1,2}\s*[日号]?)/)
+          if (m) value = m[1].replace(/\s+/g, '')
+        } else if (rule.kind === 'num' && rule.attr === '年龄') {
+          const m = tail.match(/(\d{1,3})\s*(?:岁|周岁)/)
+          if (m) value = m[1]
+        } else if (rule.kind === 'num') {
+          if (rule.attr === '房租' && /首付|月供/.test(c)) continue
+          value = amountAfter(c, hit.index + hit[0].length)
+        } else {
+          const m = c.slice(hit.index).match(rule.after)
+          if (m) value = (m[1] || m[0] || '').replace(/\s+/g, '')
+        }
         if (rule.kind === 'num' && !/^\d+$/.test(value)) value = ''
         // 假设/否定句里的数字不是「值」。「那边工资只有 6000~7000（最后没去）」
         // 跟「我月薪 3000」不是矛盾 —— 一个是没发生的offer。
         // 区间（6000~7000）是估价不是事实，也不收
-        if (/\d\s*[~-～]\s*\d/.test(c.slice(hit.index).slice(0, 40))) value = ''
-        if (value && /最后没|没去|没有去|考虑过|如果|要是|假如|估计|预计|可能|本来以为/.test(`${c}${whole}`)) {
+        if (rule.kind === 'num' && /\d\s*[~～\-]\s*\d/.test(c.slice(hit.index).slice(0, 40))) value = ''
+        if (value && /最后没|没去|没有去|考虑过|如果|要是|假如|估计|预计|可能|本来以为/.test(c)) {
           if (!/谈|签|定下|已经|现在/.test(c)) value = ''
         }
       }
       if (!value) continue
-      out.push({
+      const slot = {
         subject: subjectOf(whole, base + hit.index),
         attr: rule.attr,
         kind: rule.kind,
         value: rule.kind === 'place' ? normalizePlace(value) : rule.kind === 'date' ? normalizeDate(value) : value,
-      })
-      break // 一个小句只取第一个命中的属性
+      }
+      const sig = `${slot.subject}|${slot.attr}|${slot.value}`
+      if (seen.has(sig)) continue
+      seen.add(sig)
+      out.push(slot)
     }
   }
   return out
@@ -292,9 +335,9 @@ export function findContradictions(env = process.env, options = {}) {
       for (const [k, list] of byKey) {
         const uniq = [...new Set(list.map((s) => s.value))]
         const multi = uniq.length > 1
-        // 一条记忆里自带多个值 = 时间线（「2 月云州…10 月杭州」）。
+        // 一条记忆里自带多个值 = 时间线（「2 月示例…10 月杭州」）。
         // 它不跟**自己**比，但里面的每个值仍然要参与跨条比较 ——
-        // 否则「更早在长沙月薪 3000 / 现在 11000」这种最该被看见的更新会被整条跳过。
+        // 否则「更早在长沙月薪 3000 / 现在 12000」这种最该被看见的更新会被整条跳过。
         if (multi) timeline.push({ note: n, key: k, values: uniq })
         if (!perKey.has(k)) perKey.set(k, [])
         for (const v of new Set(list.map((s) => s.value))) {
@@ -318,8 +361,8 @@ export function findContradictions(env = process.env, options = {}) {
           seen.add(sig)
           // 时间维度：两边的正文日期差 >30 天 && 都带日期 → 更可能是「后来变了」，
           // 同期的不同值才叫真矛盾。这不是判死，只是给结果分档，方便人先看同期的。
-          const d1 = eventDate(reps[i].note.text)
-          const d2 = eventDate(reps[j].note.text)
+          const d1 = Number(reps[i].note.eTs) || eventDate(reps[i].note.text)
+          const d2 = Number(reps[j].note.eTs) || eventDate(reps[j].note.text)
           const gapDays = d1 && d2 ? Math.round(Math.abs(d1 - d2) / 86400000) : null
           pairs.push({
             key: k,
@@ -336,7 +379,7 @@ export function findContradictions(env = process.env, options = {}) {
     }
     pairs.sort((x, y) => (x.attr + x.subject).localeCompare(y.attr + y.subject))
 
-    // 弱候选：同一个人、「地点类」但属性不同（住在青山 vs 在白鹭上学）。
+    // 弱候选：同一个人、「地点类」但属性不同（住在甲城 vs 在乙湖上学）。
     // 这类不能直接判矛盾 —— 住哪和在哪上学本来就可以不同 —— 但它正是「同实体不同值」
     // 最常出现的形态，值得列出来给人扫一眼。
     const weak = []

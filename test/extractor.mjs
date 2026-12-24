@@ -36,8 +36,8 @@ await ok('规则层：寒暄和空指令不往下送', () => {
 })
 
 await ok('规则层：信号词优先于长度门槛', () => {
-  // 「她不住青山，住在白鹭区」只有十几个字，但它是纠正事实——短不等于没价值
-  const short = ex.rulePass('她不住青山，住在白鹭区')
+  // 「她不住甲区，住在乙区」只有十几个字，但它是纠正事实——短不等于没价值
+  const short = ex.rulePass('她不住甲区，住在乙区')
   assert.equal(short.ok, true)
   assert.match(short.why, /纠正/)
   assert.equal(ex.rulePass('以后都先备份再改配置').ok, true)
@@ -97,6 +97,79 @@ await ok('候选只能被接受一次', () => {
   const cand = ex.pushCandidate({ candidate: { action: 'add', text: '一次性候选' }, why: '测试', source: 'api' }, env)
   assert.ok(ex.acceptCandidate(cand.id, env))
   assert.equal(ex.acceptCandidate(cand.id, env), null)
+})
+
+await ok('更新候选的目标不存在时保持 pending，不吞掉候选', () => {
+  const cand = ex.pushCandidate(
+    { candidate: { action: 'update', targetId: 'm_missing', text: '更新失败测试' }, why: '测试', source: 'api' },
+    env,
+  )
+  const r = ex.acceptCandidate(cand.id, env)
+  assert.equal(r?.ok, false)
+  const after = ex.readCandidates(env).find((c) => c.id === cand.id)
+  assert.equal(after.state, 'pending')
+  assert.ok(ex.acceptCandidate(cand.id, env)?.ok === false)
+  assert.ok(ex.setCandidateState(cand.id, 'rejected', env))
+  assert.equal(ex.readCandidates(env).find((c) => c.id === cand.id).state, 'rejected')
+})
+
+await ok('候选可编辑后收下：override.text 覆盖，新记忆用新文本', () => {
+  const cand = ex.pushCandidate(
+    {
+      candidate: { action: 'add', text: '模型给出的原始候选文本', tags: ['旧标签'] },
+      why: '测试',
+      source: 'api',
+    },
+    env,
+  )
+  const note = ex.acceptCandidate(cand.id, env, {
+    text: '  人工改过的候选文本  ',
+    tags: ['新标签'],
+    aliases: ['改过的别名'],
+  })
+  assert.ok(note?.id, '覆盖文本后应能收下')
+  assert.equal(note.text, '人工改过的候选文本')
+  assert.deepEqual(note.tags, ['新标签'])
+  assert.deepEqual(note.aliases, ['改过的别名'])
+  const saved = store.readNotes(env).find((n) => n.id === note.id)
+  assert.equal(saved.text, '人工改过的候选文本', '落盘的新记忆应使用覆盖后的文本')
+  assert.ok(!store.readNotes(env).some((n) => n.text === '模型给出的原始候选文本'), '不应把原始候选文本写进库')
+  assert.equal(ex.readCandidates(env).find((c) => c.id === cand.id).state, 'accepted')
+})
+
+await ok('候选可编辑后收下：覆盖为空文本报 ok:false 且不消费候选', () => {
+  const cand = ex.pushCandidate(
+    { candidate: { action: 'add', text: '原始文本不该被写进库' }, why: '测试', source: 'api' },
+    env,
+  )
+  const r = ex.acceptCandidate(cand.id, env, { text: '   ' })
+  assert.equal(r?.ok, false, '空文本应报 ok:false')
+  assert.equal(ex.readCandidates(env).find((c) => c.id === cand.id).state, 'pending', '候选不该被消费')
+  assert.ok(!store.readNotes(env).some((n) => n.text === '原始文本不该被写进库'), '空文本时不能偷偷写入原文')
+  // 候选没被消费，改对之后仍可正常收下
+  const note = ex.acceptCandidate(cand.id, env, { text: '改对之后的文本' })
+  assert.equal(note?.text, '改对之后的文本')
+  assert.equal(ex.readCandidates(env).find((c) => c.id === cand.id).state, 'accepted')
+})
+
+await ok('候选可编辑后收下：update 分支也使用 override.text 作为新版文本', () => {
+  const target = store.addNote({ text: '更新候选旧版本', tags: ['旧版标签'] }, env)
+  const cand = ex.pushCandidate(
+    {
+      candidate: { action: 'update', targetId: target.id, text: '模型建议的新版本' },
+      why: '测试',
+      source: 'api',
+    },
+    env,
+  )
+  const r = ex.acceptCandidate(cand.id, env, { text: '人工修订后的新版文本' })
+  assert.ok(r?.note?.id, '更新候选应成功')
+  assert.equal(r.note.text, '人工修订后的新版文本')
+  const all = store.readNotes(env)
+  assert.equal(all.find((n) => n.id === target.id).supersededBy, r.note.id)
+  assert.equal(all.find((n) => n.id === r.note.id).text, '人工修订后的新版文本')
+  assert.equal(all.find((n) => n.id === r.note.id).tags.includes('旧版标签'), true, '没覆盖 tags 时应沿用旧标签')
+  assert.equal(ex.readCandidates(env).find((c) => c.id === cand.id).state, 'accepted')
 })
 
 fs.rmSync(tmp, { recursive: true, force: true })

@@ -27,7 +27,8 @@ const MAX_CHARS = 4000
 const MAX_CARRIER = 4 * 1024 * 1024 // stdout 半行缓存上限，防对端乱吐字节把内存吃光
 
 function modelDir(env) {
-  return env.DSH_MEMO_MODEL_DIR || path.join(memoRoot(env), 'models', MODEL_NAME)
+  const custom = env?.DSH_MEMO_MODEL_DIR ?? process.env.DSH_MEMO_MODEL_DIR
+  return custom || path.join(memoRoot(env), 'models', MODEL_NAME)
 }
 
 function timeoutMs(env) {
@@ -61,6 +62,9 @@ export function embedReady(env = process.env) {
 let pg = null // { child, ready: Promise<number|null>, pending: Map, carrier, stderr }
 let seq = 0
 let queue = Promise.resolve() // 请求串行化：一次只让 sidecar 干一件事
+// 模型/依赖坏了时，Python 会立刻报 ready:false。此前只认 ready:true，白白等到 20 秒超时，
+// 而且下一轮再拉一遍。失败后短暂退避，让检索尽快落回词面，而不是反复拉进程。
+let readyFailUntil = 0
 
 function failAll(p, value) {
   for (const [, item] of p.pending) {
@@ -89,6 +93,7 @@ function teardown(p, why, env) {
 
 /** 拉起 sidecar 并等它报 ready。失败（python 不在、模型烂了、超时）返回 null。 */
 function ensureProc(env) {
+  if (Date.now() < readyFailUntil) return Promise.resolve(null)
   if (pg && !pg.dead) return pg.ready
   const script = SERVICE
   if (!fs.existsSync(script)) return Promise.resolve(null)
@@ -122,6 +127,7 @@ function ensureProc(env) {
     }
     const timer = setTimeout(() => {
       dbg(env, 'ready timeout')
+      readyFailUntil = Date.now() + 30_000
       done(null)
     }, READY_TIMEOUT_MS)
 
@@ -143,7 +149,12 @@ function ensureProc(env) {
         } catch {
           continue // 不是协议行（比如库自己打的字），忽略
         }
-        if (msg && msg.id == null && msg.ready) {
+        if (msg && msg.id == null && Object.prototype.hasOwnProperty.call(msg, 'ready')) {
+          if (!msg.ok) {
+            if (msg.error) p.stderr.push(String(msg.error))
+            readyFailUntil = Date.now() + 60_000
+            dbg(env, 'sidecar not ready', msg.error || 'unknown')
+          }
           done(msg.ok ? Number(msg.dim) || 0 : null)
           continue
         }

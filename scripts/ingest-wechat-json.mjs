@@ -5,7 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const store = await import(path.join(root, 'dsh-memo', 'lib', 'store.js'))
+const store = await import(path.join(root, 'dsh-go-memo', 'lib', 'store.js'))
 
 const file = process.argv[2]
 if (!file) { console.error('用法：node scripts/ingest-wechat-json.mjs <导出的.json> [--out x.json]'); process.exit(1) }

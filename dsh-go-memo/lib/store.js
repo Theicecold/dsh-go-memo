@@ -4,6 +4,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import {
   withFileLock,
   parseNoteLines,
@@ -37,8 +38,26 @@ export function memoFile(name, env) {
   return path.join(memoRoot(env), name)
 }
 
+/** 一条记忆是否还在“有效”状态：未作废、未被新版本取代。 */
+export function isLiveNote(note) {
+  return Boolean(note && !note.deleted && !note.supersededBy)
+}
+
 function ensure(dir) {
   fs.mkdirSync(dir, { recursive: true })
+}
+
+/** 小文件原子写：写同目录临时文件再 rename，避免读方看到半截内容。 */
+function writeTextAtomic(file, body) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = `${file}.tmp.${process.pid}`
+  fs.writeFileSync(tmp, body)
+  try {
+    fs.renameSync(tmp, file)
+  } catch (e) {
+    try { fs.unlinkSync(tmp) } catch {}
+    throw e
+  }
 }
 
 /** 写锁文件跟 notes.jsonl 同目录：换数据目录不会串锁，删目录也不会留下一把无主的锁。 */
@@ -205,18 +224,20 @@ export function addNote({ text, tags = [], aliases = [], session = '', evidence 
     if (existing) return { ...existing, duplicate: true }
 
     const now = Date.now()
+    const cleanTags = (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8)
+    // 分池结果直接落盘：显式 kind 优先，否则按来源标签推断。
+    // 不再看 evidence——它只是出处标注，带 evidence 的工程条目不是对话流水。
+    const finalKind = kind === 'fact' || kind === 'event' ? kind : noteKind({ tags: cleanTags })
     const note = {
       id: `m_${now}_${Math.random().toString(36).slice(2, 7)}`,
       ts: now,
       text: body,
       ...(evidence ? { evidence: String(evidence).slice(0, 200) } : {}),
-      // 显式指定分池。不写就让 noteKind() 按来源标签推断——
-      // 但 tags 里带「微信」这类来源词的工程记忆会被误判成 event（实测踩过）。
-      ...(kind === 'fact' || kind === 'event' ? { kind } : {}),
+      kind: finalKind,
       // eTs：事情实际发生的时间（毫秒）。和 ts（写入时间）分开存——
       // 蒸馏之后 ts 全是「今天」，时间线就废了；eTs 从正文日期抽出来才排得对。
       ...(Number(eTs) > 0 ? { eTs: Number(eTs) } : {}),
-      tags: (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8),
+      tags: cleanTags,
       // aliases：同一件事的其它说法（「清理/精简/剔除」）。写记忆时顺手补，检索时一起匹配。
       aliases: (Array.isArray(aliases) ? aliases : [])
         .map((a) => String(a).trim().slice(0, 60))
@@ -226,6 +247,9 @@ export function addNote({ text, tags = [], aliases = [], session = '', evidence 
       deleted: false,
     }
     appendLine(memoFile('notes.jsonl', env), JSON.stringify(note) + '\n')
+    // 追加写入也刷新备份：以前只有整文件重写才备份，纯追加的库会让体检报
+    // 「最近一次备份超过 7 天」。backupNotes 自带分钟级去重，不会每条都写一份。
+    backupNotes(env, 'append')
     rebuildIndex(env)
     return note
   }
@@ -281,6 +305,34 @@ export function setDeleted(id, deleted, env) {
 }
 
 /**
+ * 常驻（置顶）一条记忆：每轮都会带给模型，不用等检索命中。
+ *
+ * 只允许作用于有效记忆（未作废、未被取代）——回收站和历史版本钉了也不会被注入，
+ * 与其留下一个让人困惑的标记，不如直接拒绝。
+ * 和 updateNote 的区别：这是分类/展示上的状态，不是事实变更，所以原地改字段，
+ * 不写新版本，也不碰 uid/evidence/session/kind 等任何其它字段。
+ */
+export function pinNote(id, pinned, env) {
+  const apply = () => {
+    const all = readNotes(env)
+    const note = all.find((n) => n.id === id)
+    if (!isLiveNote(note)) return null
+    const next = Boolean(pinned)
+    if (note.pinned === next) return note
+    note.pinned = next
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return note
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] pinNote 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
  * 自动备份：把 notes.jsonl 存一份带时间戳的快照。
  *
  * 为什么需要：今天出过三次事故，每次都是手动 `cp` 了一份才敢回滚。
@@ -291,7 +343,7 @@ export function setDeleted(id, deleted, env) {
  *
  * 同一分钟内重复调用只做一次——批量操作时每条都备份会写一堆一样的文件。
  */
-export function backupNotes(env = process.env, reason = 'auto') {
+export function backupNotes(env = process.env, reason = 'auto', unique = false) {
   const dir = memoRoot(env)
   const src = memoFile('notes.jsonl', env)
   if (!fs.existsSync(src)) return null
@@ -301,17 +353,23 @@ export function backupNotes(env = process.env, reason = 'auto') {
     const now = new Date()
     const p = (x) => String(x).padStart(2, '0')
     const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}`
-    const dest = path.join(bdir, `notes-${stamp}-${String(reason).slice(0, 12)}.jsonl`)
+    const suffix = unique ? `-${String(Date.now()).slice(-6)}-${Math.random().toString(36).slice(2, 6)}` : ''
+    const dest = path.join(bdir, `notes-${stamp}-${String(reason).slice(0, 12)}${suffix}.jsonl`)
     if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return dest // 这一分钟已经备过
     fs.copyFileSync(src, dest)
 
-    // 只留最近 10 份
+    // 轮换要区分普通快照和安全快照：
+    //   · 普通日常快照保留最近 10 份；
+    //   · purge（彻底删除前）和 preimport（导入覆盖前）是「后悔药」，
+    //     绝不能跟着普通轮换被误删，单独保留最近 20 份。
     const files = fs
       .readdirSync(bdir)
       .filter((f) => f.startsWith('notes-') && f.endsWith('.jsonl'))
       .map((f) => ({ f, t: fs.statSync(path.join(bdir, f)).mtimeMs }))
-      .sort((a, b) => b.t - a.t)
-    for (const old of files.slice(10)) {
+    const isSafety = (f) => /-purge(?:-|\.)/.test(f) || /-preimport(?:-|\.)/.test(f)
+    const regular = files.filter((x) => !isSafety(x.f)).sort((a, b) => b.t - a.t)
+    const safety = files.filter((x) => isSafety(x.f)).sort((a, b) => b.t - a.t)
+    for (const old of [...regular.slice(10), ...safety.slice(20)]) {
       try {
         fs.unlinkSync(path.join(bdir, old.f))
       } catch {
@@ -347,8 +405,7 @@ export function recordSearch(query, env = process.env) {
   // 去重（同一个词只留最近一次）+ 只留最近 30 个
   const next = [{ q, t: Date.now() }, ...list.filter((x) => x && x.q !== q)].slice(0, 30)
   try {
-    fs.mkdirSync(memoRoot(env), { recursive: true })
-    fs.writeFileSync(file, JSON.stringify(next) + '\n')
+    writeTextAtomic(file, JSON.stringify(next) + '\n')
   } catch {
     /* 写不进去不影响搜索本身 */
   }
@@ -357,7 +414,7 @@ export function recordSearch(query, env = process.env) {
 /** 清空搜索历史。面板那个「清空历史」按钮该调这个，而不是自己去写文件。 */
 export function clearSearchHistory(env = process.env) {
   try {
-    fs.writeFileSync(path.join(memoRoot(env), 'search-history.json'), '[]\n')
+    writeTextAtomic(path.join(memoRoot(env), 'search-history.json'), '[]\n')
     return true
   } catch {
     return false
@@ -408,35 +465,116 @@ export function backupStatus(env = process.env) {
 export function updateNote(id, patch = {}, env) {
   const apply = () => {
     const all = readNotes(env)
-    const old = all.find((n) => n.id === id)
-    if (!old) return null
-    // addNote 内部也会拿锁 —— 锁按进程重入，所以这里嵌套调用不会自锁死
-    const created = addNote(
-      {
-        text: patch.text ?? old.text,
-        tags: patch.tags ?? old.tags ?? [],
-        aliases: patch.aliases ?? old.aliases ?? [],
-        kind: patch.kind ?? noteKind(old),
-        eTs: patch.eTs ?? old.eTs ?? 0,
-        force: true,
-      },
-      env,
-    )
-    if (!created) return null
-    // 再把旧条目标成「被谁取代」
-    const fresh = readNotes(env)
-    const at = fresh.findIndex((n) => n.id === id)
-    if (at >= 0) {
-      fresh[at] = { ...fresh[at], supersededBy: created.id, supersededAt: Date.now() }
-      if (!writeAll(fresh, env)) return { note: created, replaced: id, writeFailed: true }
-      rebuildIndex(env)
+    let old = all.find((n) => n.id === id)
+    if (!old || old.deleted) return null
+    // 传进来的可能是历史版本 id：沿着取代链走到当前版本再改，别让两个版本同时有效。
+    const seen = new Set()
+    while (old?.supersededBy) {
+      if (seen.has(old.id)) return null
+      seen.add(old.id)
+      const next = all.find((n) => n.id === old.supersededBy)
+      if (!next || next.deleted) return null
+      old = next
     }
-    return { note: created, replaced: id }
+    const body = String(patch.text ?? old.text ?? '').trim().slice(0, MAX_NOTE_CHARS)
+    if (!body) return null
+    const now = Date.now()
+    // 写新版 + 给旧版打 supersededBy 放在同一次原子重写里：
+    // 中途失败不会留下“两条都有效”的分叉；evidence/session 等出处字段原样保留。
+    const created = {
+      ...old,
+      id: `m_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      ts: now,
+      text: body,
+      tags: (Array.isArray(patch.tags) ? patch.tags : old.tags || []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8),
+      aliases: (Array.isArray(patch.aliases) ? patch.aliases : old.aliases || []).map((a) => String(a).trim().slice(0, 60)).filter(Boolean).slice(0, 8),
+      ...(patch.evidence !== undefined ? { evidence: String(patch.evidence || '').slice(0, 200) } : {}),
+      ...(patch.session !== undefined ? { session: String(patch.session || '') } : {}),
+      ...(patch.kind === 'fact' || patch.kind === 'event' ? { kind: patch.kind } : {}),
+      ...(Number(patch.eTs ?? old.eTs) > 0 ? { eTs: Number(patch.eTs ?? old.eTs) } : {}),
+      deleted: false,
+    }
+    delete created.supersededBy
+    delete created.supersededAt
+    old.supersededBy = created.id
+    old.supersededAt = now
+    all.push(created)
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { note: created, replaced: old.id }
   }
   try {
     return withFileLock(lockFile(env), apply)
   } catch (e) {
     warn(`[memo] updateNote 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
+ * 合并若干条记忆成一条新记录，旧条目在**同一次**原子重写里移入回收站。
+ * 之前工具层先 addNote 再逐条 setDeleted：任意一步拿不到锁/写失败就留下
+ * “新条目已生效、旧条目还没退休”的半成品，返回值里的 retired 甚至没检查 setDeleted 的结果。
+ */
+export function mergeNotes({ text, ids, tags = [], aliases = [], kind = '', eTs = 0, keep = false }, env) {
+  const wanted = Array.isArray(ids) ? [...new Set(ids.map(String))] : []
+  if (!wanted.length) return null
+  const body = String(text || '').trim().slice(0, MAX_NOTE_CHARS)
+  if (!body) return null
+  const apply = () => {
+    const all = readNotes(env)
+    const targets = wanted.map((id) => all.find((n) => n.id === id && !n.deleted && !n.supersededBy))
+    if (targets.some((n) => !n)) return { error: 'missing', note: null, retired: 0 }
+    // 新文本如果和已有有效条目同名（忽略空白/大小写/句末标点），不要制造两条 live。
+    // 与 addNote 的判重语义一致：命中任何一条 live 就返回 duplicate，不写也不动旧条目。
+    const key = normalize(body)
+    const duplicate = all.find((n) => isLiveNote(n) && normalize(n.text) === key)
+    if (duplicate) return { error: 'duplicate', duplicate: true, note: duplicate, retired: 0 }
+    const now = Date.now()
+    const cleanTags = (Array.isArray(tags) ? tags : []).map((t) => String(t).trim()).filter(Boolean).slice(0, 8)
+    // 出处不能因为合并就丢：多条来源去重后用全角分号拼起来。
+    const uniqJoin = (field) =>
+      [...new Set(targets.map((n) => String(n[field] || '').trim()).filter(Boolean))].join('；')
+    const evidence = uniqJoin('evidence')
+    const session = uniqJoin('session')
+    // 显式 kind 优先；否则沿用目标条目的池（任一 event 即 event），再按标签兜底。
+    const finalKind =
+      kind === 'fact' || kind === 'event'
+        ? kind
+        : targets.some((n) => noteKind(n) === 'event') || noteKind({ tags: cleanTags }) === 'event'
+          ? 'event'
+          : 'fact'
+    const created = {
+      id: `m_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      ts: now,
+      text: body,
+      kind: finalKind,
+      ...(evidence ? { evidence } : {}),
+      ...(session ? { session } : {}),
+      ...(Number(eTs) > 0 ? { eTs: Number(eTs) } : {}),
+      tags: cleanTags,
+      aliases: (Array.isArray(aliases) ? aliases : []).map((a) => String(a).trim().slice(0, 60)).filter(Boolean).slice(0, 8),
+      // 合并时只要有一条来源是常驻，新条目就继承常驻——否则「合并后每轮还记得」会悄悄失效。
+      ...(targets.some((n) => n.pinned === true) ? { pinned: true } : {}),
+      deleted: false,
+    }
+    all.push(created)
+    let retired = 0
+    if (!keep) {
+      for (const old of targets) {
+        if (old.id === created.id) continue
+        old.deleted = true
+        retired += 1
+      }
+    }
+    if (!writeAll(all, env)) return { error: 'write', note: null, retired: 0 }
+    rebuildIndex(env)
+    return { note: created, retired }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] mergeNotes 拿不到写锁：${e?.message || e}`)
     return null
   }
 }
@@ -453,7 +591,7 @@ export function purgeNote(id, env) {
     // 先单独留一份 'purge' 快照：writeAll 内部那份是分钟级去重的，
     // 同一分钟里刚有别的写入时它不会重新备份，快照可能停在几十秒前。
     // 对不可恢复的动作，宁可多写一个文件，也要保证「删之前的那一版」在盘上。
-    backupNotes(env, 'purge')
+    backupNotes(env, 'purge', true)
     const all = readNotes(env)
     const at = all.findIndex((n) => n.id === id)
     if (at < 0) return null
@@ -501,6 +639,119 @@ export function addTags(ids, tag, env) {
     return withFileLock(lockFile(env), apply)
   } catch (e) {
     warn(`[memo] addTags 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/** 去掉某条记忆上的一个分类/来源标签（原地改，不产生历史版本）。 */
+export function removeTag(id, tag, env) {
+  const want = String(tag || '').trim().slice(0, 12)
+  if (!want) return null
+  const apply = () => {
+    const all = readNotes(env)
+    const note = all.find((n) => n.id === id)
+    if (!note) return null
+    const tags = Array.isArray(note.tags) ? note.tags : []
+    if (!tags.includes(want)) return { count: 0 }
+    note.tags = tags.filter((t) => t !== want)
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { count: 1 }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] removeTag 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
+ * 标签治理：把全库（含回收站与已被取代的历史版本）里的标签 from 改名成 to。
+ *
+ * 为什么连回收站/旧版本也一起改：恢复一条旧记忆时，如果它的标签还是旧名，
+ * 刚合并掉的标签就会「复活」。历史版本虽然不参与检索，但恢复/回溯时仍会被看到，
+ * 标签口径必须全库一致。
+ *
+ * 原地改 tags，不写新版本（分类不是事实变更）。结果里：
+ *   changed = 实际被改动的条目数（0 表示没动）
+ *   notes   = 被改动的条目 id 列表
+ *   count   = changed 的兼容别名（跟 addTags/removeTag 的返回字段对齐）
+ */
+export function mergeTags(from, to, env) {
+  const src = String(from || '').trim().slice(0, 12)
+  const dst = String(to || '').trim().slice(0, 12)
+  if (!src || !dst) return null // 空值拒绝
+  if (src === dst) return { changed: 0, notes: [], count: 0 } // 相同：无操作
+  const apply = () => {
+    const all = readNotes(env)
+    const touched = []
+    for (const note of all) {
+      const tags = Array.isArray(note.tags) ? note.tags : []
+      if (!tags.includes(src)) continue
+      // 替换后去重：一条里同时有 from 和 to 时只留一个 to，顺序按首次出现保留。
+      const next = [...new Set(tags.map((t) => (t === src ? dst : t)))]
+      note.tags = next.length > 8 ? next.slice(0, 8) : next
+      touched.push(note.id)
+    }
+    if (touched.length === 0) return { changed: 0, notes: [], count: 0 }
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { changed: touched.length, notes: touched, count: touched.length }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] mergeTags 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/**
+ * 标签治理：把某个标签从全库所有条目（含回收站/已被取代的历史版本）上彻底去掉。
+ * 返回值同 mergeTags：{ changed, notes, count }。
+ */
+export function deleteTag(tag, env) {
+  const want = String(tag || '').trim().slice(0, 12)
+  if (!want) return null
+  const apply = () => {
+    const all = readNotes(env)
+    const touched = []
+    for (const note of all) {
+      const tags = Array.isArray(note.tags) ? note.tags : []
+      if (!tags.includes(want)) continue
+      note.tags = tags.filter((t) => t !== want)
+      touched.push(note.id)
+    }
+    if (touched.length === 0) return { changed: 0, notes: [], count: 0 }
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { changed: touched.length, notes: touched, count: touched.length }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] deleteTag 拿不到写锁：${e?.message || e}`)
+    return null
+  }
+}
+
+/** 只改分类池（fact/event），不动正文、不产生历史版本。 */
+export function setKind(id, kind, env) {
+  if (kind !== 'fact' && kind !== 'event') return null
+  const apply = () => {
+    const all = readNotes(env)
+    const note = all.find((n) => n.id === id)
+    if (!note) return null
+    note.kind = kind
+    if (!writeAll(all, env)) return null
+    rebuildIndex(env)
+    return { count: 1 }
+  }
+  try {
+    return withFileLock(lockFile(env), apply)
+  } catch (e) {
+    warn(`[memo] setKind 拿不到写锁：${e?.message || e}`)
     return null
   }
 }
@@ -590,7 +841,7 @@ export function tokens(text) {
  * 为什么要分：库里其实躺着两种完全不同的东西。
  *   · fact  ——口径、偏好、踩坑、架构决定。长期有效，条数少（几十条），每轮都值得看。
  *   · event ——关系里的对话流水。量最大，只有被问到具体人/事/时间时才该出现。
- * 混在一个索引里的后果实测过：用户问「插件怎么不好用」，2-gram 检索把「她生日 7-12」
+ * 混在一个索引里的后果实测过：用户问「插件怎么不好用」，2-gram 检索把「她生日 1-2」
  * 顶到了第一 —— 因为「她/说/我/家」这类字在 374 条流水里遍地都是，把工程结论挤掉了。
  *
  * 判据用「来源标签」而不是猜语义：带来源标签的必然是对话流水，其余是工程口径。
@@ -614,13 +865,16 @@ export function eventSources() {
   return [...EVENT_SOURCES]
 }
 
-/** 这条记忆属于哪个池：'fact' 还是 'event'。显式写过 kind 就听它的。 */
+/**
+ * 这条记忆属于哪个池：'fact' 还是 'event'。
+ * 显式写过 kind 就听它的；否则只看来源标签——evidence 只是出处标注，不参与分池
+ * （实测 22 条带 evidence 的工程条目因此被错分到 event）。
+ */
 export function noteKind(note) {
   const k = note?.kind
   if (k === 'fact' || k === 'event') return k
   const tags = note?.tags || []
   if (tags.some((t) => EVENT_SOURCES.has(t))) return 'event'
-  if (note?.evidence) return 'event'
   return 'fact'
 }
 
@@ -750,8 +1004,7 @@ function bumpHits(ids, env, isInject) {
     }
   }
   try {
-    fs.mkdirSync(memoRoot(env), { recursive: true })
-    fs.writeFileSync(memoFile('hits.json', env), JSON.stringify(stats, null, 2) + '\n')
+    writeTextAtomic(memoFile('hits.json', env), JSON.stringify(stats, null, 2) + '\n')
   } catch {
     /* 统计失败不影响记忆本身 */
   }
@@ -770,7 +1023,7 @@ function clip(s, n) {
 
 /** 重写 INDEX.md：给人看的目录。条数控制在一屏能扫完的量。 */
 export function rebuildIndex(env) {
-  const all = readNotes(env).filter((n) => !n.deleted)
+  const all = readNotes(env).filter(isLiveNote)
   const lines = [
     '# 记忆本目录',
     '',
@@ -779,12 +1032,10 @@ export function rebuildIndex(env) {
   ]
   for (const n of all.slice(-80).reverse()) {
     const tags = (n.tags || []).length ? ` [${n.tags.join('/')}]` : ''
-    lines.push(`- ${day(n.ts)}${tags} ${clip(n.text, 70)}`)
+    lines.push(`- ${day(Number(n.eTs) || Number(n.ts))}${tags} ${clip(n.text, 70)}`)
   }
   if (all.length === 0) lines.push('（还空着。让我「记住」点什么，就会出现在这里。）')
-  const dir = memoRoot(env)
-  ensure(dir)
-  fs.writeFileSync(memoFile('INDEX.md', env), lines.join('\n') + '\n')
+  writeTextAtomic(memoFile('INDEX.md', env), lines.join('\n') + '\n')
   return all.length
 }
 
@@ -806,13 +1057,31 @@ export function renderHits(hits, budget = 520) {
 /** 记录本轮真正注入的条目（面板「这次用到」用）。 */
 export function writeLastInject(snapshot, env) {
   try {
-    fs.writeFileSync(path.join(memoRoot(env), 'last-inject.json'), JSON.stringify(snapshot, null, 1) + '\n')
+    const dir = memoRoot(env)
+    fs.mkdirSync(dir, { recursive: true })
+    const targets = [path.join(dir, 'last-inject.json')]
+    const sid = String(snapshot?.sessionId || '')
+    if (sid) {
+      const hash = createHash('sha1').update(sid).digest('hex').slice(0, 16)
+      targets.push(path.join(dir, `last-inject.${hash}.json`))
+    }
+    for (const target of targets) {
+      const tmp = `${target}.tmp.${process.pid}`
+      fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 1) + '\n')
+      fs.renameSync(tmp, target)
+    }
   } catch {}
 }
 
-export function readLastInject(env) {
+export function readLastInject(env, sessionId = '') {
   try {
-    return JSON.parse(fs.readFileSync(path.join(memoRoot(env), 'last-inject.json'), 'utf8'))
+    const dir = memoRoot(env)
+    if (sessionId) {
+      const hash = createHash('sha1').update(String(sessionId)).digest('hex').slice(0, 16)
+      const per = path.join(dir, `last-inject.${hash}.json`)
+      if (fs.existsSync(per)) return JSON.parse(fs.readFileSync(per, 'utf8'))
+    }
+    return JSON.parse(fs.readFileSync(path.join(dir, 'last-inject.json'), 'utf8'))
   } catch {
     return null
   }

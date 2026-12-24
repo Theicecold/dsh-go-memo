@@ -1,19 +1,19 @@
-// 一条命令发版：改三个 package.json 的版本 → 往 CHANGELOG 顶部插一段 → 提交 → 打 tag。
+// 一条命令发版：改两个 package.json 的版本 → 同步市场条目 → 往 CHANGELOG 顶部插一段
+// → 只 add 明确的发布文件 → 提交 → 打 tag。
 //
 // 用法：
 //   node scripts/release.mjs 0.4.1 "一句话说明这次改了什么"
 //   node scripts/release.mjs patch "修了 X"      # patch / minor / major 自动递增
 //
-// 只做本地动作；要推到 GitHub 再 `git push && git push --tags`（见 docs/PUBLISHING.md）。
+// 只做本地动作；要推到 GitHub / 发 npm 见 docs/PUBLISHING.md（或 scripts/ship.mjs）。
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-// local-memo 是早年的目录名，2026-11 已经并进 dsh-go-memo 并删掉了。
-// 路径写死会让「目录不存在」变成发版中断（ENOENT），所以按存在性过滤。
-const targets = ['package.json', 'dsh-go-memo/package.json', 'local-memo/package.json'].filter((f) =>
+// 根 package.json 是工作区/版本源，dsh-go-memo/package.json 是实际发布包。
+const targets = ['package.json', 'dsh-go-memo/package.json'].filter((f) =>
   fs.existsSync(path.join(root, f)),
 )
 
@@ -38,15 +38,34 @@ if (!want) {
   process.exit(1)
 }
 
+// 发版必须从干净的工作区开始：本脚本只提交版本/CHANGELOG 等元数据，
+// 未提交的功能改动和新增测试不会被带进 tag；先 commit 完再发版。
+const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: root }).toString().split('\n').filter(Boolean)
+if (dirty.length) {
+  console.error('拒绝发版：工作区还有未提交/未跟踪文件，先把它们提交或清理。')
+  for (const line of dirty.slice(0, 12)) console.error('  ' + line)
+  console.error('（代码改动必须先进 commit，否则 tag 会漏掉它们。）')
+  process.exit(1)
+}
+
 const version = nextVersion(want)
 const date = new Date().toISOString().slice(0, 10)
 
-// 1) 三个包的版本
+// 1) 两个包的版本
 for (const rel of targets) {
   const file = path.join(root, rel)
   const json = JSON.parse(fs.readFileSync(file, 'utf8'))
   json.version = version
   fs.writeFileSync(file, JSON.stringify(json, null, 2) + '\n')
+}
+
+// 1.5) 市场条目的版本跟着走（不在这里改的话，市场页会停在旧版本）。
+const marketEntryFile = path.join(root, 'docs', 'market-entry', 'dsh-go-memo.json')
+if (fs.existsSync(marketEntryFile)) {
+  const json = JSON.parse(fs.readFileSync(marketEntryFile, 'utf8'))
+  json.version = version
+  fs.writeFileSync(marketEntryFile, JSON.stringify(json, null, 2) + '\n')
+  console.log(`市场条目已同步：docs/market-entry/dsh-go-memo.json → ${version}`)
 }
 
 // 2) CHANGELOG 顶部插入
@@ -73,7 +92,18 @@ if (fs.existsSync(readmeFile)) {
 
 // 3) 提交与打标签
 const run = (...args) => execFileSync('git', args, { cwd: root, stdio: 'inherit' })
-run('add', '-A')
+// 只把本次发布真正改到/要记录的文件加入提交；绝不用 git add -A，避免把未跟踪或无关改动带上。
+const releaseFiles = [
+  'package.json',
+  'dsh-go-memo/package.json',
+  'CHANGELOG.md',
+  'README.md',
+  'dsh-go-memo/README.md',
+  'docs/market-entry/dsh-go-memo.json',
+  'LICENSE',
+  'dsh-go-memo/LICENSE',
+].filter((rel) => fs.existsSync(path.join(root, rel)))
+run('add', '--', ...releaseFiles)
 run('commit', '-m', `v${version}${summary ? `：${summary}` : ''}`)
 run('tag', '-a', `v${version}`, '-m', `v${version}`)
 

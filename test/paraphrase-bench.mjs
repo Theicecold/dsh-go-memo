@@ -5,7 +5,11 @@
 import { searchNotes, noteKind } from '../dsh-go-memo/lib/store.js'
 import { recallSemantic } from '../dsh-go-memo/lib/semantic.mjs'
 import { shutdown } from '../dsh-go-memo/lib/embed.mjs'
-const env = process.env.DSH_HOME ? process.env : { ...process.env, DSH_HOME: '/root/.dsh' }
+if (!process.env.DSH_HOME) {
+  console.error('这是本地数据基准：先设置 DSH_HOME（例如 DSH_HOME=/root/.dsh）再运行。')
+  process.exit(1)
+}
+const env = process.env
 
 // 每条都是「人话」，刻意避开记忆里原来的措辞
 const CASES = [
@@ -14,7 +18,7 @@ const CASES = [
   { q: '手机一黑屏任务就断了', want: /锁屏/, kind: 'fact' },
   { q: '卡太多了打开就崩', want: /世界书太大|HTML 面板/, kind: 'fact' },
   { q: '网络老断跟代理有关系吗', want: /梯子|代理/, kind: 'fact' },
-  { q: '什么时候才能推新版本', want: /发版必须由 YG|版本策略/, kind: 'fact' },
+  { q: '什么时候才能推新版本', want: /发版必须由|版本策略/, kind: 'fact' },
   { q: '那个模型界面里的开关到底是啥', want: /推理等级|思考开关/, kind: 'fact' },
   { q: '她现在心情不好的时候我要怎么做', want: /生气|哄|情绪/, kind: 'event' },
   { q: '她家里人怎么看我', want: /家里/, kind: 'event' },

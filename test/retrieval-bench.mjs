@@ -13,7 +13,11 @@ import { searchNotes, noteKind, readNotes } from '../dsh-go-memo/lib/store.js'
 import { recallSemantic, semanticStatus } from '../dsh-go-memo/lib/semantic.mjs'
 import { shutdown } from '../dsh-go-memo/lib/embed.mjs'
 
-const env = process.env.DSH_HOME ? process.env : { ...process.env, DSH_HOME: '/root/.dsh' }
+if (!process.env.DSH_HOME) {
+  console.error('这是本地数据基准：先设置 DSH_HOME（例如 DSH_HOME=/root/.dsh）再运行。')
+  process.exit(1)
+}
+const env = process.env
 
 // 标准答案写成「命中这条记忆正文里必须出现的片段」。
 // 刻意写了几个换说法的题（"关思考" vs 记忆里的"关闭思考"），那是语义模型的强项。
@@ -23,7 +27,7 @@ const CASES = [
   { q: '一次能导入几个角色卡', want: /导入角色卡一次上限/, kind: 'fact' },
   { q: '为什么开了梯子就连不上', want: /梯子/, kind: 'fact' },
   { q: '关思考为什么不起作用', want: /关闭思考|思考开关|推理等级/, kind: 'fact' },
-  { q: '发版谁说了算', want: /发版必须由 YG/, kind: 'fact' },
+  { q: '发版谁说了算', want: /发版必须由/, kind: 'fact' },
   { q: '锁屏以后任务怎么停了', want: /锁屏/, kind: 'fact' },
   { q: '世界书太大卡崩了怎么办', want: /世界书/, kind: 'fact' },
   { q: '删素材的规矩', want: /删除素材的规矩/, kind: 'fact' },

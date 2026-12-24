@@ -1,7 +1,7 @@
 # 上架材料与发布清单（dsh-go 插件市场）
 
 > 给 dsh-go 的「适配 DSH Go」区提交用的材料，以及自己发 npm 的步骤。
-> 写于 2026-11-29。名字定为 **`dsh-go-memo`**（npm 上 `dsh-memo` / `dsh-memory` 都已被别人占用）。
+> 写于 2026-11-29，2026-12-24 更新现状：包名 **`dsh-go-memo`**，仓库已 public，npm 已发布 `0.11.0`。
 
 ---
 
@@ -16,44 +16,38 @@
 
 ## 1. 发布前必做（按顺序）
 
-### 1.1 改名（连带三处，必须一起改）
+### 1.1 现状核对（2026-12-24）
 
-```bash
-cd "/sdcard/DSH工作区/插件"
+以下均已完成，无需重复操作：
 
-# ① 包名
-#    dsh-go-memo/package.json       name: "dsh-go-memo"，并删掉 "private": true
-# ② 插件树条目
-#    dsh-memo/cordis.patch.yml   insert 里的 name: "dsh-go-memo"（id 保持 dsh-memo）
-# ③ 本机 profile（否则下次重启内核插件加载不到）
-cp /root/.dsh/profiles/web/package.json /tmp/profile-package.json.bak
-#    dependencies 里的键 "dsh-memo" → "dsh-go-memo"
-#    dsh.profile.bundles 数组里的 "dsh-memo" → "dsh-go-memo"
-
-dsh plugin --profile web add "/sdcard/DSH工作区/插件/dsh-go-memo"
-ls -la /root/.dsh/profiles/web/node_modules/@theicecold/   # 应看到 dsh-memo -> 工作区
-```
-
-改完**重启内核**确认插件还在、面板还能开。回滚就是把备份的 package.json 拷回去、`pnpm add` 原来的名字。
+- 仓库 `https://github.com/Theicecold/dsh-go-memo` 为 **public**；
+- 包名 **`dsh-go-memo`**：根 `package.json` 是工作区/版本源，`dsh-go-memo/package.json` 是实际发布包；
+- npm 上已发布 `0.11.0`；`gh` 已登录；
+- 后续发版与 npm 发布按 `docs/PUBLISHING.md` 走。
 
 ### 1.2 打包自检
 
 ```bash
-cd dsh-memo && npm pack --dry-run
+cd dsh-go-memo && npm pack --dry-run
 ```
 
-当前结果：108.6 kB（解包 302.6 kB）、15 个文件，只含 `lib/` + `package.json`。
+应包含 `lib/`、`py/`、`scripts/`、`cordis.patch.yml`、`README.md`、`LICENSE`、`package.json`。
+`dsh-go-memo/LICENSE` 与根 LICENSE 相同，npm 会自动包含包根 LICENSE。
 **不能进包的**：模型（23MB，靠 `scripts/fetch-model.mjs` 下载）、`data/`、任何 jsonl 数据。
 
 ### 1.3 打标签发版
 
 ```bash
-npm run release -- minor "首次公开发布：长期记忆插件"
+npm run release -- minor "这次改了什么"   # 仅本地 commit + tag
 git push origin master --tags
-cd dsh-memo && npm publish --access public
+# npm 发布前先查登录与版本未被占用，再 publish
+npm whoami --registry https://registry.npmjs.org/
+npm view dsh-go-memo@<version> version --registry https://registry.npmjs.org/
+cd dsh-go-memo && npm publish --access public --registry https://registry.npmjs.org/
 ```
 
-`npm publish` 需要本机登录过 npm（`npm login`），这一步得由账号持有人执行。
+`npm publish` 需要本机登录过 npmjs（`npm login --registry=https://registry.npmjs.org/`），
+这一步得由账号持有人执行。
 
 ---
 
@@ -70,7 +64,7 @@ cd dsh-memo && npm publish --access public
 | 许可 | MIT |
 | 最低 App 版本 | dsh-go 0.2.0+（原生面板与消息菜单依赖 App 侧 `dshGo` 桥接） |
 | 最低 DSH | `engines.dsh: >=0.2.0` |
-| 依赖 | 无 npm 依赖；语义检索可选 `python3` + `onnxruntime` + 23MB 本地模型 |
+| 依赖 | 无 npm 依赖；语义检索可选 `python3` + `onnxruntime` + `tokenizers` + 23MB 本地模型 |
 
 ### 2.2 一句话（中文）
 
@@ -111,7 +105,7 @@ cd dsh-memo && npm publish --access public
 1. 面板「记忆」列表（标题 + 统计行 + 筛选器）
 2. 单条详情（原文 + 标签 + 出处 + 作废/恢复按钮）
 3. 整理页（分类管理 / 语义索引 / 待归档）
-4. 设置页（12 项配置，展示 `自动提取 = 宿主模型`）
+4. 全部设置页（12 项配置）
 
 ---
 
@@ -119,15 +113,15 @@ cd dsh-memo && npm publish --access public
 
 > 「记忆本（dsh-go-memo）是为 dsh-go 写的本地记忆插件，MIT，无 npm 依赖，默认不联网。
 > 用到了 App 的原生面板（`session.tab` / `chat.panel` / `features` 三处）和消息菜单，最低 App 版本 0.2.0。
-> 仓库 README 里有安装与降级说明；语义检索是可选项，不装 `onnxruntime` 也能用。
+> 仓库 README 里有安装与降级说明；语义检索是可选项，不装 `onnxruntime` / `tokenizers` 也能用。
 > 想要的信息（风险能力、截图、双语介绍）都在 docs/MARKET-SUBMISSION.md。」
 
 ---
 
-## 4. 还没做的
+## 4. 状态与还没做的
 
-- [ ] 改名 + 重新链接 profile（1.1），需要重启内核验证
-- [ ] `npm login` 后 `npm publish --access public`
-- [ ] 打 tag、写 Release notes
+- [x] 仓库 public、包名 `dsh-go-memo`、npm `0.11.0` 已发布
+- [x] tag 与 GitHub Release `v0.11.0`
 - [ ] 拍 4 张截图
-- [ ] 把仓库描述改成市场里那句一句话
+- [ ] 向 `ccch1mneyyy/dsh-go-market` 提 PR（条目见 `docs/market-entry/dsh-go-memo.json`）
+- [ ] 把仓库描述改成市场里那句一句话（当前仓库描述仍是旧版「…知识图谱」）

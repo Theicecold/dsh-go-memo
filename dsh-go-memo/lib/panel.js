@@ -2,14 +2,14 @@
 // 由 lib/index.js 的 apply() 调用 installPanel(ctx)。
 //
 // 信息架构（2026-11 重构，对应 docs/UX-AUDIT.md 的第二版）：
-//   看  默认视图：一行统计 + 「说句话就能找」+ 来源筛选器 + 最近 10 条
+//   看  默认视图：一行统计 + 最近 5 条 + 底部一级入口（搜索去「找」）
 //   找  搜索 + 时间/分类/来源筛选 + 结果列表（原来藏在「浏览记忆 → 搜索」里）
 //   回  回顾（第四层视图，2026-11 补）：按月时间轴 / 随机重温 / 这一年
 //   理  分类管理 / 查重 / 回收站 / 导出 / 这次用到的记忆，低频操作全收在这里
 //
 // 「回顾」为什么必须单独有一层：搜索解决的是「我知道我要找什么」，而真实需求里
 // 一大半是「我们上个月聊过什么」「她最近提过哪些不舒服」——这类问题没有关键词，
-// 只有范围。三个视图（最近 10 条 / 搜索 / 整理）里没有任何一个能翻得动 345 条，
+// 只有范围。三个视图（最近 5 条 / 搜索 / 整理）里没有任何一个能翻得动 345 条，
 // 所以时间轴是补这个洞的，随机重温是补「连问题都想不起来」的那个洞。
 // 这一层纯读：不删、不改、不写，列表项全都点得开（能点进去看全文）。
 //
@@ -19,19 +19,23 @@
 //
 // 三条规矩：
 //   ① 顶层只有 4 个视图；任何一条记忆最多三次点按就到（视图 → 时间轴月份 → 条目 → 详情）
-//   ② 覆盖率 > 50% 的标签是「来源」（阿青 / 微信这类），只当筛选器，不进分类列表
+//   ② 覆盖率 > 50% 的标签是「来源」（测试来源 / 微信这类），只当筛选器，不进分类列表
 //   ③ 主操作（记一条 / 换视图）排在视图最后，落在大拇指够得到的那半屏
 import fs from 'node:fs'
 import path from 'node:path'
-import { semanticStatus, dropSemanticCache } from './semantic.mjs'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { semanticStatus, dropSemanticCache, recallSemantic } from './semantic.mjs'
 import { loadCards } from './cards.mjs'
+import { findContradictions } from './contradictions.mjs'
 import { readCandidates, setCandidateState, acceptCandidate, readApiTest, runApiTest } from './extractor.mjs'
 // 改正文必须走 store.updateNote：它是「写新版 + 给旧版打 supersededBy」这一整套，
 // 面板自己手写一份就成了第二套真相，以后两边规则迟早分叉。
 // 搜索历史同理：记与读都走 store，面板只管把它画出来——
 // 搜索词不是记忆，不进 notes.jsonl、不进检索、也不该由面板另存一份。
-import { addNote, setDeleted, purgeNote, addTags, updateNote, recordSearch, readSearchHistory, clearSearchHistory, exportDir } from './store.js'
+import { addNote, setDeleted, purgeNote, addTags, removeTag, mergeTags, deleteTag, setKind, noteKind, updateNote, pinNote, recordSearch, readSearchHistory, clearSearchHistory, exportDir, noteIndexText, verifyNotes, backupStatus, notesLockStatus, memoRoot, readLastInject } from './store.js'
 import { loadConfig, saveConfigFile } from './config.js'
+import { exportBackup, importBackup } from '../scripts/backup-export.mjs'
 
 const memoDir = () => path.join(process.env.DSH_HOME || path.join(process.env.HOME || '/root', '.dsh'), 'memo')
 const dayStr = (ts) => {
@@ -55,11 +59,14 @@ const REL_ZH = { depends: '前提', refines: '相关', 'same-topic': '相关', s
 const SOURCE_RATIO = 0.5
 // 条数太少时比例没有意义，不做来源判定
 const SOURCE_MIN_TOTAL = 4
-const RECENT = 10 // 「记忆」页里最多列几条
+const RECENT = 5 // 「记忆」页里最多列几条
 // 一页 12 条：列表短一点，底部那条「记一条 / 换视图」就不用翻太远
 const PAGE = 12
 // 「记一条」的最短长度。面板和工具层各有一处门槛，挪成常量免得以后改一处漏一处。
 const MIN_NOTE_CHARS = 4
+// 面板表单提交走 App 的 4KiB request.value 上限，中文一条 1000 字约 3KB；
+// 更长的正文请走 memo_update，否则会在 App 侧被拒绝/截断。
+const EDIT_MAX_CHARS = 1000
 
 // 四个顶层视图：id 决定 action 名（open-see / open-find / open-again / open-tidy）
 // tab 文案的教训：原来是「看 / 找 / 理」三个单字，用户直接说看不懂是哪一页。
@@ -97,10 +104,35 @@ const AGAIN = [
 // bulk    —— 待确认的批量加标签 { tag, ids }。ids 是「按下按钮那一刻」的快照：
 //            确认页上的「将对 N 条生效」必须和真正会改动的那批完全一致，
 //            中途数据变了就宁可让用户重来，不能悄悄多改几条。空 = 没有待确认的批量操作。
-const ui = { tab: 'see', sub: '', src: 'all', query: '', range: 'all', cat: '', openId: '', confirm: '', page: 0, edit: '', notice: null, dupPair: null, month: '', seed: 1, ro: false, trashGroup: '', bulk: null, candId: '' }
+const UI_DEFAULTS = { sessionId: '', tab: 'see', sub: '', src: 'all', query: '', range: 'all', cat: '', openId: '', confirm: '', page: 0, edit: '', notice: null, dupPair: null, month: '', seed: 1, ro: false, trashGroup: '', bulk: null, candId: '', candText: '', semanticQuery: '', semanticResultText: '', conflictKey: '', backupFile: '', tagFrom: '', tagTo: '', tagDelete: '' }
+const ui = { ...UI_DEFAULTS }
+
+/** 长按保存后把面板定位到刚保存/已存在的那条详情，让用户当场看到到底存了什么。 */
+function focusSavedNote(id) {
+  Object.assign(ui, {
+    tab: 'see', sub: '', src: 'all', query: '', range: 'all', cat: '', openId: id,
+    confirm: '', page: 0, edit: '', notice: null, dupPair: null, month: '', seed: 1,
+    ro: false, trashGroup: '', bulk: null, candId: '',
+  })
+  supportPending = false
+}
 
 /** 判「有没有改」用：忽略空白差异，避免只多打一个空格就生成一条历史版本。 */
 const sameText = (a, b) => String(a || '').replace(/\s+/g, '') === String(b || '').replace(/\s+/g, '')
+
+/** 长按菜单传来的正文按协议是字符串；同时兼容旧版对象形状，别把入口做成摆设。 */
+const messageText = (scope) => {
+  const m = scope?.message
+  return String((typeof m === 'string' ? m : m?.text) ?? scope?.text ?? '').trim()
+}
+
+/** 把面板表单里的标签串拆成数组（中英文逗号都认）。 */
+const splitTagsInput = (value) =>
+  String(value || '')
+    .split(/[,，]/)
+    .map((s) => s.trim().slice(0, 12))
+    .filter(Boolean)
+    .slice(0, 8)
 
 // 面板只保留「读」的实现（渲染要同步，读全量最快）；所有写操作一律走 store。
 //
@@ -159,8 +191,17 @@ function readHits() {
  * 判重、2000 字截断、原子追加 + fsync、重建 INDEX.md 都在那一层，
  * 面板只负责把结果翻成人话。
  */
-function saveNewNote(text) {
-  return addNote({ text }, process.env)
+function saveNewNote(text, options = {}) {
+  return addNote(
+    {
+      text,
+      tags: options.tags || [],
+      ...(options.kind === 'event' || options.kind === 'fact' ? { kind: options.kind } : {}),
+      ...(options.session ? { session: String(options.session) } : {}),
+      ...(options.evidence ? { evidence: String(options.evidence).slice(0, 200) } : {}),
+    },
+    process.env,
+  )
 }
 
 function findNote(id) {
@@ -187,7 +228,7 @@ function live() {
 
 /**
  * 「最近发生的事」：只收有事件时间的记忆。
- * 人设类（「她信八字」「我不喝酒」）本来就不发生在某一天，混进时间线会把真正的
+ * 人设类（「某人信八字」「我不喝酒」）本来就不发生在某一天，混进时间线会把真正的
  * 时间线整个盖住——手机上实测就是这个效果：最近 10 条全是我刚蒸馏出来的人设卡。
  */
 function recentNotes() {
@@ -256,7 +297,7 @@ function pickRandom(list, k, seed) {
 
 /**
  * 把标签切成两类：
- *   sources —— 覆盖率 > 50%（阿青 / 微信），它们是「从哪来的」，只做顶部筛选器
+ *   sources —— 覆盖率 > 50%（测试来源 / 微信），它们是「从哪来的」，只做顶部筛选器
  *   cats    —— 覆盖率 ≤ 50%（家人 / 健康 / 工作），才有归类意义，按条数排序
  */
 function splitTags(all) {
@@ -277,9 +318,18 @@ const passCat = (n) =>
   !ui.cat ? true : ui.cat === '__none' ? (n.tags || []).length === 0 : (n.tags || []).includes(ui.cat)
 const passRange = (n) => {
   const days = ui.range === '7d' ? 7 : ui.range === '30d' ? 30 : 0
-  return !days || Number(n.ts || 0) >= Date.now() - days * 86400000
+  // 按“事情发生的时间”筛，而不是录入/蒸馏重写时间；没有 eTs 才回落到记录时间。
+  return !days || Number(sortTs(n) || 0) >= Date.now() - days * 86400000
 }
-const passQuery = (n) => !ui.query || String(n.text).toLowerCase().includes(ui.query.toLowerCase())
+const passQuery = (n) => {
+  const terms = String(ui.query || '')
+    .toLowerCase()
+    .split(/[\s,，、]+/)
+    .filter(Boolean)
+  if (!terms.length) return true
+  const text = noteIndexText(n).toLowerCase()
+  return terms.every((t) => text.includes(t))
+}
 
 /** 「找」里当前条件筛出来的条目（也用于「给这一类都加上」）。 */
 function filtered() {
@@ -352,7 +402,7 @@ function noteItem(n, ro = false) {
 /**
  * 来源筛选：用下拉而不是一排按钮。
  *
- * 为什么改：actions 在手机上每个按钮占满一整行——「全部来源 / 阿青 298 / 微信 282」
+ * 为什么改：actions 在手机上每个按钮占满一整行——「全部来源 / 测试来源 298 / 微信 282」
  * 竖着排就是 3 行，加上时间筛选 4 行，一屏还看不到记忆列表。实测截图确认过。
  * 下拉一栏就放下了，省 5 行空间。
  */
@@ -393,33 +443,53 @@ function sourceRow(all) {
  * 有「记一条」时是 1+3，回顾页不给写入口时是 0+3。
  */
 /**
+ * 把一组按钮排成紧凑网格。App 的 actions 组件会把同一组里的按钮逐个纵向排开
+ * （实测），所以想并排时要把每个按钮单独放进一个 actions，再用 row 包住。
+ * 这样按钮还是真正的按钮，不用拿文字冒充。
+ */
+function actionGrid(items, perRow = 2) {
+  const rows = []
+  for (let i = 0; i < items.length; i += perRow) {
+    const chunk = items.slice(i, i + perRow)
+    if (chunk.length === 1) {
+      rows.push({ type: 'actions', items: chunk })
+    } else {
+      rows.push({
+        type: 'row',
+        style: { columns: 'equal' },
+        children: chunk.map((item) => ({ type: 'actions', items: [item] })),
+      })
+    }
+  }
+  return rows.length === 1 ? rows[0] : { type: 'stack', style: { gap: 'S' }, children: rows }
+}
+
+/**
  * 底部导航。只有 3 个「切到别的页」的按钮——当前页不出现（点了也没用）。
  *
- * 「记一条」只在「记忆」页出现：手机上 actions 每个按钮占一整行（实测确认，App 的固定行为），
- * 5 个按钮就是 5 行，一屏全被导航吃掉。写记忆放它自然的位置——记忆页，其余页面省这一行。
+ * 「记一条」只在「记忆」页出现：写记忆放它自然的位置，其余页面省这一行。
+ * 按钮排成 3 列（3 个时）或 2×2（4 个时），不再一个按钮占一整行。
  */
 function bottomBar(allowWrite = true) {
   const others = TABS.filter(([k]) => k !== ui.tab)
   const showWrite = allowWrite && ui.tab === 'see'
-  return {
-    type: 'actions',
-    items: [
-      ...(showWrite ? [{ label: '记一条', action: 'open-write', icon: 'write' }] : []),
-      ...others.map(([k, label, icon]) => ({ label, action: `open-${k}`, icon })),
-    ],
-  }
+  const items = [
+    ...(showWrite ? [{ label: '记一条', action: 'open-write', icon: 'write' }] : []),
+    ...others.map(([k, label, icon]) => ({ label, action: `open-${k}`, icon })),
+  ]
+  return actionGrid(items, items.length === 3 ? 3 : 2)
 }
 
 /** 回顾页顶部那三个子页按钮。当前那个打勾，免得人不知道自己站在哪一页。 */
 function subNav(current) {
-  return {
-    type: 'actions',
-    items: AGAIN.map(([sub, label, icon]) => ({
+  return actionGrid(
+    AGAIN.map(([sub, label, icon]) => ({
       label: sub === current ? `✓ ${label}` : label,
       action: `again-${sub || 'timeline'}`,
       icon,
     })),
-  }
+    3,
+  )
 }
 
 /** 一条记忆「跟什么有关」：先看关系边，没有边就退到同分类。 */
@@ -449,7 +519,7 @@ function relatedItems(note, ro = false) {
   // 没有关系边时，用同分类兜底，详情页永远有「跟什么有关」这一块
   const mine = note.tags || []
   const same = readNotes().filter(
-    (n) => !n.deleted && n.id !== note.id && (n.tags || []).some((t) => mine.includes(t)),
+    (n) => !n.deleted && !n.supersededBy && n.id !== note.id && (n.tags || []).some((t) => mine.includes(t)),
   )
   if (same.length === 0) {
     return [{ type: 'text', text: '还没有相关记忆。以后我连线了会出现在这里。', tone: 'muted' }]
@@ -466,52 +536,39 @@ function seeView() {
   const all = live()
   const { cats } = splitTags(all)
   const dead = readNotes().filter((n) => n.deleted).length
-  // 时间线只收「有事件时间」的记忆；人设卡在下面的说明里单独提，不占最近列表
-  const recent = recentNotes().filter(passSrc).slice(0, RECENT)
+  const pinned = all.filter((n) => n.pinned).length
+  const semReady = semanticStatus().ready
+  // 首页是“全部记忆”的入口，不能只列有 eTs 的条目：面板手写的新条目没有 eTs，
+  // 以前刚保存就会在首页显示“还没有记忆”。人设/无日期条目按记录时间参与排序即可。
+  const recent = all.filter(passSrc).slice(0, RECENT)
+  const persona = all.filter((n) => !n.eTs).length
   return {
     v: 2,
     type: 'stack',
     children: [
       {
         type: 'text',
-        text: `${all.length} 条 · ${cats.length} 类${dead ? ` · 回收站 ${dead}` : ''}`,
+        text: `${all.length} 条 · ${cats.length} 类${pinned ? ` · 常驻 ${pinned}` : ''}${dead ? ` · 回收站 ${dead}` : ''}`,
         tone: 'muted',
+        style: { size: 'caption' },
       },
-      { type: 'text', text: '全部记忆，新的在最上面。想找以前某件事，直接在下面搜。', tone: 'muted' },
-      // 搜索框和来源合并成一个表单：手机上每个控件占一整行，
-      // 分成两个表单就是两行 + 两个按钮，合并后一行 + 一个按钮。
-      {
-        type: 'form',
-        submit: 'search',
-        submitLabel: '搜索',
-        children: [
-          {
-            type: 'textField',
-            label: '用一句话找记忆',
-            bind: 'data.query',
-            placeholder: '比如 梯子 / 猫 / 插件',
-          },
-          ...sourceSelect(all),
-        ],
-      },
+      ...(!semReady
+        ? [{ type: 'text', text: '语义检索还没装：现在只能按关键词找。去「整理 → 更多工具 → 本地语义模型」安装。', tone: 'warn' }]
+        : []),
       ...(recent.length
-        ? [{ type: 'text', text: `最近 ${recent.length} 条${ui.src === 'all' ? '' : `（${ui.src}）`}`, tone: 'muted' }]
+        ? [{ type: 'text', text: `最近 ${recent.length} 条${ui.src === 'all' ? '' : `（${ui.src}）`}`, tone: 'muted', style: { size: 'caption' } }]
         : []),
       recent.length
         ? { type: 'list', items: recent.map((n) => noteItem(n)) }
         : {
             type: 'emptyState',
-            title: '还没有记忆',
-            message: '说「记住…」，或长按我的回复选「记到记忆本」',
+            title: all.length ? '这个来源下还没有记忆' : '还没有记忆',
+            message: all.length ? '换一个来源筛选试试' : '说「记住…」，或长按我的回复选「记到记忆本」',
             icon: 'note',
           },
-      (() => {
-        // 人设类记忆（没有事件日期的）不进时间线，但得让人知道它们在库里
-        const persona = all.filter((n) => !n.eTs).length
-        return persona
-          ? { type: 'text', text: `另有 ${persona} 条人设/常驻事实（不发生在某一天，去「搜索」里看）`, tone: 'muted' }
-          : null
-      })(),
+      ...(all.length > recent.length
+        ? [{ type: 'text', text: all.length - recent.length === persona ? `另有 ${persona} 条没有事件时间的常驻事实，也在「搜索」里。` : `还有 ${all.length - recent.length} 条，去「搜索」里翻。`, tone: 'muted', style: { size: 'caption' } }]
+        : []),
       bottomBar(),
     ].filter(Boolean),
   }
@@ -530,8 +587,12 @@ function findView() {
   const catOptions = [
     { label: '全部分类', value: 'all' },
     { label: '未分类', value: '__none' },
-    ...cats.slice(0, 22).map((c) => ({ label: `${c.tag} ${c.n}`, value: c.tag })),
+    ...cats.slice(0, 21).map((c) => ({ label: `${c.tag} ${c.n}`, value: c.tag })),
   ]
+  // 当前分类可能不在前 21 个（分类很多），至少要让当前筛选在表单里显示出来。
+  if (ui.cat && ui.cat !== '__none' && !catOptions.some((o) => o.value === ui.cat)) {
+    catOptions.push({ label: ui.cat, value: ui.cat })
+  }
 
   const cond = condText()
   // 「筛过了」的判定：四个条件里至少有一个人主动调过。没有它，「这一批」就是整库。
@@ -541,7 +602,7 @@ function findView() {
     v: 2,
     type: 'stack',
     children: [
-      { type: 'text', text: '换种说法也能搜到。', tone: 'muted' },
+      { type: 'text', text: '关键词、分类、来源、时间都能筛；多个词用空格隔开。', tone: 'muted', style: { size: 'caption' } },
       // 四个条件合并成一个表单、一个按钮。
       //
       // 为什么：form 和 actions 在手机上是「一个控件占满一整行」的布局（实测截图确认）。
@@ -574,16 +635,20 @@ function findView() {
           },
         ],
       },
+      actionGrid([
+        { label: '按意思找', action: 'open-semantic', icon: 'sparkle' },
+        { label: '全部设置', action: 'open-settings', icon: 'settings' },
+      ]),
       // 搜索历史紧贴在搜索框下面：用户点进来多半就是想「再搜一次上次那个词」，
       // 位置越靠近输入框，越不用在页面上找。
       ...historyBlock(historyWords()),
       { type: 'text', text: `${list.length} 条 · ${cond}`, tone: 'muted' },
       shown.length
         ? { type: 'list', items: shown.map((n) => noteItem(n)) }
-        : {
+          : {
             type: 'emptyState',
             title: '没找到',
-            message: ui.query || ui.cat || ui.src !== 'all' ? '换个词，或者把筛选放宽一点' : '还没有记忆',
+            message: ui.query || ui.cat || ui.src !== 'all' || ui.range !== 'all' ? '换个词，或者把筛选放宽一点' : '还没有记忆',
             action: { label: '清空条件', action: 'clear-filter' },
           },
       ...(list.length > PAGE
@@ -593,7 +658,7 @@ function findView() {
               items: [
                 ...(ui.page > 0 ? [{ label: '上一页', action: 'page-prev' }] : []),
                 ...(ui.page * PAGE + PAGE < list.length
-                  ? [{ label: `下一页 ${ui.page + 1}/${pages}`, action: 'page-next' }]
+                  ? [{ label: `下一页 ${ui.page + 2}/${pages}`, action: 'page-next' }]
                   : []),
               ],
             },
@@ -921,78 +986,93 @@ function yearView() {
 function tidyView() {
   const all = live()
   const sem = semanticStatus()
-  // 事件卡：把「一件事被拆成几条流水」合起来看。只在整理页露一行统计，
-  // 因为它是个派生视图，不是用户需要天天操作的东西。
-  let cfgNow = {}
-  try {
-    cfgNow = loadConfig()
-  } catch {
-    cfgNow = {}
+  const { cats } = splitTags(all)
+  const dead = readNotes().filter((n) => n.deleted).length
+  return {
+    v: 2,
+    type: 'stack',
+    style: { gap: 'S' },
+    children: [
+      {
+        type: 'row',
+        style: { columns: 'equal' },
+        children: [
+          { type: 'metric', label: '记忆', value: String(all.length), caption: '条' },
+          { type: 'metric', label: '分类', value: String(cats.length), caption: '类' },
+        ],
+      },
+      {
+        type: 'row',
+        style: { columns: 'equal' },
+        children: [
+          {
+            type: 'metric',
+            label: '语义索引',
+            value: sem.ready ? `${sem.cached}/${all.length}` : '未装',
+            caption: sem.ready ? '已索引' : '词面检索',
+            tone: sem.ready ? 'good' : 'warn',
+          },
+          { type: 'metric', label: '回收站', value: String(dead), caption: '条', tone: dead ? 'warn' : 'info' },
+        ],
+      },
+      actionGrid([
+          { label: '常驻记忆', action: 'open-pinned', icon: 'pin' },
+          { label: '分类管理', action: 'open-cats', icon: 'folder' },
+      ]),
+      actionGrid([
+          { label: '回收站', action: 'open-trash', icon: 'delete' },
+          { label: '全部设置', action: 'open-settings', icon: 'settings' },
+      ]),
+      { type: 'actions', items: [{ label: '更多工具', action: 'open-more', icon: 'puzzle' }] },
+      bottomBar(),
+    ],
   }
-  const extractOn = cfgNow.extract && cfgNow.extract !== 'off' ? cfgNow.extract : ''
+}
+
+function moreView() {
   let candCount = 0
   try {
     candCount = readCandidates().filter((c) => c.state === 'pending').length
   } catch {
     candCount = 0
   }
-  let cardInfo = null
-  try {
-    const cards = loadCards()
-    cardInfo = { total: cards.length, multi: cards.filter((c) => c.members.length > 1).length }
-  } catch {
-    cardInfo = null
-  }
-  const { cats, sources } = splitTags(all)
-  const dead = readNotes().filter((n) => n.deleted).length
-  const edges = readEdges().length
+  const heading = (text) => ({ type: 'text', text, tone: 'muted', style: { size: 'caption', weight: 'semibold' } })
   return {
     v: 2,
     type: 'stack',
+    style: { gap: 'S' },
     children: [
-      { type: 'text', text: '归类和收拾用的：改分类、查重复、清回收站、导出、看检索状态。平时不用来这儿。', tone: 'muted' },
-      {
-        type: 'keyValue',
-        items: [
-          ['记忆', `${all.length} 条`],
-          ['分类', `${cats.length} 类`],
-          ['关系', `${edges} 条`],
-          ['回收站', `${dead} 条`],
-          ['语义索引', sem.ready ? `${sem.cached} / ${all.length} 条` : '未装模型'],
-          ['事件卡', cardInfo ? `${cardInfo.total} 张（${cardInfo.multi} 张是几件事合起来的）` : '未生成'],
-        ],
-      },
-      {
-        type: 'list',
-        items: [
-          { title: '分类管理', subtitle: `${cats.length} 类，按条数排`, icon: 'folder', action: 'open-cats' },
-          { title: '语义索引', subtitle: sem.ready ? `${sem.model} · ${sem.dim} 维 · 已建 ${sem.cached} 条` : '未装本地模型，现在走词面检索', icon: 'search', action: 'open-sem' },
-          { title: '找出重复', subtitle: '两条太像，就把新的那条收起来', icon: 'copy', action: 'open-dup' },
-          {
-            title: '自动提取',
-            subtitle: extractOn ? `已开（${extractOn === 'api' ? '外部 API' : '宿主模型'}）` : '关 · 现在只靠手动记',
-            icon: 'sparkle',
-            action: 'open-extract-set',
-          },
-          {
-            title: '待归档',
-            subtitle: candCount ? `${candCount} 条自动提取的候选等你确认` : '自动提取的候选（当前没有）',
-            icon: 'inbox',
-            action: 'open-cands',
-          },
-          { title: '回收站', subtitle: `${dead} 条，按删除原因分了组`, icon: 'delete', action: 'open-trash' },
-          { title: '这次用到的记忆', subtitle: '上一条消息里参考了哪几条', icon: 'info', action: 'open-inject' },
-          { title: '导出成文本', subtitle: '存到 Download/DSH-Go/', icon: 'download', action: 'export' },
-        ],
-      },
-      {
-        type: 'text',
-        text: sources.length
-          ? `${sources.map((s) => s.tag).join(' / ')} 是来源：只在「记忆」「搜索」的筛选器里出现，不当分类。`
-          : '标签都在分类里按条数排。',
-        tone: 'muted',
-      },
-      bottomBar(),
+      heading('维护'),
+      actionGrid([
+          { label: '体检', action: 'open-health', icon: 'info' },
+          { label: '本地语义模型', action: 'open-model', icon: 'download' },
+          { label: '自动提取', action: 'open-extract-set', icon: 'sparkle' },
+      ]),
+      heading('整理'),
+      actionGrid([
+          { label: '合并/删除标签', action: 'open-tags', icon: 'edit' },
+          { label: '需要确认的矛盾', action: 'open-conflicts', icon: 'warning' },
+      ]),
+      actionGrid([
+          { label: '找出重复', action: 'open-dup', icon: 'copy' },
+          { label: candCount ? `待归档 ${candCount}` : '待归档', action: 'open-cands', icon: 'archive' },
+      ]),
+      heading('检索'),
+      actionGrid([
+          { label: '按意思找', action: 'open-semantic', icon: 'sparkle' },
+          { label: '语义索引', action: 'open-sem', icon: 'search' },
+      ]),
+      actionGrid([
+          { label: '这次用到的记忆', action: 'open-inject', icon: 'info' },
+          { label: '来源标签', action: 'open-sources', icon: 'bookmark' },
+      ]),
+      heading('备份'),
+      actionGrid([
+          { label: '导出成文本', action: 'export', icon: 'download' },
+          { label: '导出完整备份', action: 'export-full', icon: 'downloads' },
+          { label: '从备份导入', action: 'open-backups', icon: 'downloads' },
+      ]),
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
     ],
   }
 }
@@ -1008,6 +1088,12 @@ function semView() {
   const st = semanticStatus()
   const total = live().length
   const pending = Math.max(0, total - st.cached)
+  let cfgNow = {}
+  try {
+    cfgNow = loadConfig()
+  } catch {
+    cfgNow = {}
+  }
   const back = { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] }
   if (!st.ready) {
     return {
@@ -1017,7 +1103,7 @@ function semView() {
         { type: 'callout', text: '没装本地模型。现在检索走词面匹配：同义词能中，换说法容易漏。', tone: 'warn' },
         {
           type: 'text',
-          text: '装模型：在终端跑 node scripts/fetch-model.mjs（约 23MB，走国内镜像），然后 pip install onnxruntime tokenizers，再重启引擎。装完这里会显示建库进度。',
+          text: '装模型：npm 安装在插件目录执行 node node_modules/dsh-go-memo/scripts/fetch-model.mjs（源码安装在仓库根执行 node scripts/fetch-model.mjs），约 23MB；再执行 pip install onnxruntime tokenizers，然后重启引擎。',
           tone: 'muted',
         },
         back,
@@ -1033,6 +1119,7 @@ function semView() {
         items: [
           ['模型', st.model],
           ['维度', `${st.dim} 维`],
+          ['语义门槛', `${cfgNow.semanticMinScore ?? 0.5}（余弦）`],
           ['已建库', `${st.cached} / ${total} 条${pending ? `（待补 ${pending}）` : ''}`],
           ['向量文件', fileSize('embeddings.bin')],
           ['索引文件', fileSize('embeddings.json')],
@@ -1047,7 +1134,7 @@ function semView() {
       {
         type: 'actions',
         items: [
-          { label: pending ? '补齐缺的向量' : '重建全部向量', action: 'sem-rebuild', icon: 'retry' },
+          { label: '重建全部向量', action: 'sem-rebuild', icon: 'retry' },
           // 清空是不可逆的（要等下次重建），所以要两下。原来点一下就清，跟「重建」只差一个词。
           {
             label: ui.confirm === 'sem-drop' ? '再点一次，清空缓存' : '清空向量缓存',
@@ -1057,6 +1144,456 @@ function semView() {
         ],
       },
       back,
+    ],
+  }
+}
+
+/** 事件来源名单：只影响分池/来源筛选，不删改任何记忆。 */
+function sourcesView() {
+  let cfg = {}
+  try {
+    cfg = loadConfig()
+  } catch {
+    cfg = {}
+  }
+  const list = Array.isArray(cfg.eventSources) ? cfg.eventSources : []
+  return {
+    v: 2,
+    type: 'stack',
+    title: '来源标签',
+    children: [
+      { type: 'text', text: '这些标签算“来源”：带来源标签的记忆归生活事件池，也出现在记忆/搜索的来源筛选里。', tone: 'muted' },
+      { type: 'keyValue', items: [['当前来源', list.join(' / ') || '（默认）微信']] },
+      {
+        type: 'form',
+        submit: 'save-sources',
+        submitLabel: '保存来源名单',
+        children: [
+          {
+            type: 'textField',
+            label: '来源标签（逗号分隔）',
+            bind: 'data.sources',
+            value: list.join('，'),
+            placeholder: '微信 / 家人 / 某个昵称',
+          },
+        ],
+      },
+      { type: 'text', text: '留空会恢复默认「微信」。改名只影响后续分池，旧条目不会被自动重写。', tone: 'muted' },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+/** 按意思找：本地语义模型（bge-small）显式检索，不依赖注入。 */
+function semanticSearchView() {
+  return {
+    v: 2,
+    type: 'stack',
+    title: '按意思找',
+    children: [
+      { type: 'text', text: '用一句自然语言描述想找的事；本页用本地语义模型找意思相近的记忆，不联网。', tone: 'muted' },
+      {
+        type: 'form',
+        submit: 'semantic-search',
+        submitLabel: '按意思找',
+        children: [
+          {
+            type: 'textField',
+            label: '想找什么',
+            bind: 'data.semanticQuery',
+            placeholder: '比如 她家里人对我们的态度',
+            maxLength: 200,
+          },
+        ],
+      },
+      { type: 'text', text: { $: 'data.semanticResultText' }, tone: 'muted' },
+      { type: 'actions', items: [{ label: '按关键词搜', action: 'open-find', icon: 'search' }] },
+      { type: 'actions', items: [{ label: '返回', action: 'page-back' }] },
+    ],
+  }
+}
+
+function tagsView() {
+  const all = live()
+  const { cats } = splitTags(all)
+  const preview = cats.slice(0, 12).map((c) => `${c.tag}(${c.n})`).join('、')
+  return {
+    v: 2,
+    type: 'stack',
+    title: '合并 / 删除标签',
+    children: [
+      {
+        type: 'text',
+        text: `当前 ${cats.length} 个分类。合并会把所有条目（含回收站/旧版本）里的旧标签换成新标签；删除会从所有条目去掉该标签。${preview ? `\n前 12 个：${preview}` : ''}`,
+        tone: 'muted',
+      },
+      ...(ui.confirm
+        ? [{ type: 'callout', text: `等待确认：${ui.confirm.replace(/^merge:/, '合并 ').replace(/^delete:/, '删除 ')}。再点一次对应按钮才会执行。`, tone: 'warn' }]
+        : []),
+      {
+        type: 'form',
+        submit: 'merge-tags',
+        submitLabel: '合并标签',
+        children: [
+          { type: 'textField', label: '把标签', bind: 'data.tagFrom', placeholder: '旧标签名' },
+          { type: 'textField', label: '合并到', bind: 'data.tagTo', placeholder: '保留的标签名' },
+        ],
+      },
+      {
+        type: 'form',
+        submit: 'delete-tag',
+        submitLabel: '删除标签',
+        children: [
+          { type: 'textField', label: '要删除的标签', bind: 'data.tagDelete', placeholder: '从所有条目去掉' },
+        ],
+      },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+function conflictsData() {
+  try {
+    return findContradictions(process.env)
+  } catch {
+    return null
+  }
+}
+
+function conflictsView() {
+  const res = conflictsData()
+  if (!res) {
+    return { v: 2, type: 'stack', children: [{ type: 'callout', text: '矛盾检测暂时不可用', tone: 'warn' }, { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] }] }
+  }
+  const pairs = res.pairs || []
+  return {
+    v: 2,
+    type: 'stack',
+    title: '需要确认的矛盾',
+    children: [
+      {
+        type: 'text',
+        text: `扫描 ${res.scanned} 条，发现 ${pairs.length} 对同一主语同一属性但值不同的记忆。这些只是线索，不一定是错；间隔超过 30 天会标成“可能是更新”。`,
+        tone: 'muted',
+      },
+      pairs.length
+        ? {
+            type: 'list',
+            items: pairs.slice(0, 20).map((p) => ({
+              title: `${p.subject}的${p.attr}：${p.a.value} ≠ ${p.b.value}`,
+              subtitle: `${p.recent === 'update' ? '可能只是更新' : '时间相近，可能是矛盾'} · 点开看两条全文`,
+              action: { id: 'open-conflict', args: { key: p.key } },
+            })),
+          }
+        : { type: 'callout', text: '没有发现需要确认的矛盾。', tone: 'good' },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+function conflictDetailView() {
+  const res = conflictsData()
+  const pair = res?.pairs?.find((p) => p.key === ui.conflictKey)
+  if (!pair) {
+    return { v: 2, type: 'stack', children: [{ type: 'callout', text: '这对矛盾找不到了，可能数据已经改过。', tone: 'warn' }, { type: 'actions', items: [{ label: '返回矛盾列表', action: 'back-conflicts' }] }] }
+  }
+  return {
+    v: 2,
+    type: 'stack',
+    title: `${pair.subject}的${pair.attr}`,
+    children: [
+      {
+        type: 'callout',
+        text:
+          pair.recent === 'update'
+            ? '两条相差超过 30 天，可能只是后来发生了变化，不一定是矛盾。'
+            : '两条时间相近、值却不同。请核对哪条对；必要时让 AI 用 memo_update / memo_merge 修正。',
+        tone: pair.recent === 'update' ? 'info' : 'warn',
+      },
+      { type: 'text', text: `A（${pair.a.value}）\n${pair.a.text}` },
+      { type: 'actions', items: [{ label: '看 A 原文', action: { id: 'open-note', args: { id: pair.a.id } } }] },
+      { type: 'text', text: `B（${pair.b.value}）\n${pair.b.text}` },
+      { type: 'actions', items: [{ label: '看 B 原文', action: { id: 'open-note', args: { id: pair.b.id } } }] },
+      { type: 'actions', items: [{ label: '返回矛盾列表', action: 'back-conflicts' }] },
+    ],
+  }
+}
+
+function backupFiles() {
+  try {
+    const dir = exportDir()
+    return fs
+      .readdirSync(dir)
+      .filter((f) => /^memo-backup-.*\.json$/.test(f))
+      .sort()
+      .reverse()
+      .slice(0, 20)
+      .map((f) => path.join(dir, f))
+  } catch {
+    return []
+  }
+}
+
+function backupsView() {
+  const files = backupFiles()
+  return {
+    v: 2,
+    type: 'stack',
+    title: '从备份导入',
+    children: [
+      { type: 'text', text: `备份目录：${exportDir()}。把导出的 memo-backup-*.json 放在这里后点开预览。`, tone: 'muted' },
+      files.length
+        ? {
+            type: 'list',
+            items: files.map((file) => ({
+              title: path.basename(file),
+              subtitle: '点开看导入预览',
+              action: { id: 'open-backup', args: { file } },
+            })),
+          }
+        : { type: 'callout', text: '这个目录里还没有 memo-backup-*.json。可以先在「整理 → 导出完整备份」导出一个。', tone: 'info' },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+function backupDetailView() {
+  const file = ui.backupFile
+  if (!file) {
+    return { v: 2, type: 'stack', children: [{ type: 'callout', text: '还没选备份文件', tone: 'warn' }, { type: 'actions', items: [{ label: '返回备份列表', action: 'open-backups' }] }] }
+  }
+  let preview
+  try {
+    preview = importBackup(file, { dryRun: true, env: process.env })
+  } catch (e) {
+    return { v: 2, type: 'stack', children: [{ type: 'callout', text: `这份备份读不了：${String(e?.message || e).slice(0, 60)}`, tone: 'bad' }, { type: 'actions', items: [{ label: '返回备份列表', action: 'open-backups' }] }] }
+  }
+  const armed = ui.confirm === `backup:${file}`
+  return {
+    v: 2,
+    type: 'stack',
+    title: '导入备份',
+    children: [
+      { type: 'text', text: path.basename(file), tone: 'muted' },
+      {
+        type: 'callout',
+        text: `将把当前记忆覆盖为备份里的 ${preview.notes} 条（其中有效 ${preview.live} 条）/ ${preview.edges} 条关系。导入前会自动留一份当前快照；导入后建议重启内核。`,
+        tone: 'warn',
+      },
+      { type: 'actions', items: [{ label: armed ? '再点一次，确认导入' : '确认导入', action: 'backup-import' }] },
+      { type: 'actions', items: [{ label: '返回备份列表', action: 'open-backups' }] },
+    ],
+  }
+}
+
+function healthView() {
+  const all = readNotes()
+  const live = all.filter((n) => !n.deleted && !n.supersededBy)
+  const dead = all.filter((n) => n.deleted).length
+  const sup = all.filter((n) => n.supersededBy).length
+  const sem = semanticStatus()
+  const bk = backupStatus(process.env)
+  const src = verifyNotes(process.env)
+  const lock = notesLockStatus(process.env)
+  const issues = []
+  if (src.error) issues.push(`源数据读不出来：${String(src.error).slice(0, 80)}`)
+  if (src.bad?.length) issues.push(`源数据有 ${src.bad.length} 行坏行（已隔离到 notes.jsonl.bad）`)
+  if (src.dupIds?.length) issues.push(`id 重复 ${src.dupIds.length} 个`)
+  if (src.missingFields?.length) issues.push(`字段有问题 ${src.missingFields.length} 行`)
+  if (lock?.locked && !lock.stale) issues.push(`写锁正被 PID ${lock.pid} 持有`)
+  if (bk.latest && Date.now() - bk.latest.t > 7 * 86400000) issues.push('最近一次备份超过 7 天')
+  if (!bk.latest) issues.push('还没有任何备份')
+  let errCount = 0
+  try {
+    const log = fs.readFileSync(path.join(memoRoot(process.env), 'panel-error.log'), 'utf8')
+    errCount = log.trim().split('\n').filter(Boolean).length
+  } catch {}
+  if (errCount) issues.push(`有 ${errCount} 条面板报错日志`)
+  const age = bk.latest ? Math.max(0, Math.round((Date.now() - bk.latest.t) / 86400000)) : null
+  return {
+    v: 2,
+    type: 'stack',
+    title: '体检',
+    children: [
+      {
+        type: 'keyValue',
+        items: [
+          ['记忆', `${all.length} 条（有效 ${live.length}，回收站 ${dead}，旧版本 ${sup}）`],
+          ['语义索引', sem.ready ? `${sem.cached} / ${live.length} 条${sem.stale ? ` · ${sem.stale} 条陈旧` : ''}` : '未装模型（词面检索）'],
+          ['备份', bk.latest ? `${bk.count} 份，最近 ${age} 天前` : '还没有'],
+          ['写锁', lock?.locked ? `PID ${lock.pid} 持有${lock.stale ? '（可能已过期）' : ''}` : '空闲'],
+          ['源数据', src.bad?.length ? `${src.bad.length} 行坏行` : '正常'],
+          ['面板报错', errCount ? `${errCount} 条` : '无'],
+        ],
+      },
+      issues.length
+        ? { type: 'callout', text: issues.join('\n'), tone: 'warn' }
+        : { type: 'callout', text: '常规体检没有发现问题。', tone: 'good' },
+      { type: 'text', text: '更完整的诊断可以问 AI「体检一下记忆本」，或运行 memo_doctor 工具。', tone: 'muted' },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+function pinnedView() {
+  const pinned = live().filter((n) => n.pinned)
+  return {
+    v: 2,
+    type: 'stack',
+    title: '常驻记忆',
+    children: [
+      {
+        type: 'text',
+        text: '设为常驻的记忆，每一轮都会带给 AI（最多 3 条生效），不用等搜索命中。适合称呼、关系、禁忌、重要口径。点开一条可以取消。',
+        tone: 'muted',
+      },
+      ...(pinned.length > 3 ? [{ type: 'callout', text: `现在钉了 ${pinned.length} 条，每轮只带前 3 条；建议只留最重要的 3 条。`, tone: 'warn' }] : []),
+      pinned.length
+        ? {
+            type: 'list',
+            items: pinned.slice(0, 20).map((n) => ({
+              title: String(n.text).slice(0, 30),
+              subtitle: `常驻 · ${noteKind(n) === 'event' ? '生活事件' : '长期事实'} · 点开看全文`,
+              action: { id: 'open-note', args: { id: n.id } },
+            })),
+          }
+        : { type: 'callout', text: '还没有常驻记忆。点开任意一条有效记忆，按「设为常驻」。', tone: 'info' },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+function modelSetupView() {
+  const sem = semanticStatus()
+  const info = readModelInstall()
+  const running = modelInstallRunning(info)
+  const { log, exit: exitFile } = modelSetupPaths()
+  let exit = null
+  try {
+    exit = fs.readFileSync(exitFile, 'utf8').trim()
+  } catch {}
+  let tail = ''
+  try {
+    const raw = fs.readFileSync(log, 'utf8')
+    tail = raw.trim().slice(-500)
+  } catch {}
+  const armed = ui.confirm === 'model-install'
+  return {
+    v: 2,
+    type: 'stack',
+    title: '本地语义模型',
+    children: [
+      {
+        type: 'text',
+        text: '语义检索靠本地模型（bge-small，约 24MB）；没有它插件会自动退回关键词检索。安装需要联网，会装 Python 的 onnxruntime/tokenizers 并下载模型，通常要一两分钟。',
+        tone: 'muted',
+      },
+      {
+        type: 'keyValue',
+        items: [
+          ['当前状态', sem.ready ? '已就绪' : '未安装 / 未就绪'],
+          ['模型', sem.model || '—'],
+          ['维度', String(sem.dim || '—')],
+          ['索引', sem.ready ? `${sem.cached} 条` : '—'],
+        ],
+      },
+      ...(sem.ready
+        ? [{ type: 'callout', text: '语义模型已就绪，不需要安装。', tone: 'good' }]
+        : running
+          ? [{ type: 'callout', text: `正在后台安装（PID ${info.pid}）。可以关掉这页，稍后回来看状态。`, tone: 'info' }]
+          : exit !== null
+            ? [
+                {
+                  type: 'callout',
+                  text: exit === '0' ? '安装命令已完成。重启内核后语义检索才会加载新模型。' : `上次安装失败（退出码 ${exit}）。看下面日志，或手动运行安装命令。`,
+                  tone: exit === '0' ? 'info' : 'warn',
+                },
+              ]
+            : []),
+      ...(tail ? [{ type: 'text', text: `最近安装日志：\n${tail}`, tone: 'muted' }] : []),
+      ...(!sem.ready && !running
+        ? [
+            {
+              type: 'actions',
+              items: [{ label: armed ? '再点一次，开始安装' : '安装本地语义模型', action: 'install-model', icon: 'download' }],
+            },
+          ]
+        : []),
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
+    ],
+  }
+}
+
+/** 全部设置。以前这些字段在 App 的插件详情页表单里，部分版本看不到；现在统一在面板里。 */
+function settingsView() {
+  let cfg = {}
+  try {
+    cfg = loadConfig()
+  } catch {
+    cfg = {}
+  }
+  const onOff = (key, label) => ({
+    type: 'select',
+    label,
+    bind: `data.${key}`,
+    value: cfg[key] === false ? 'off' : 'on',
+    options: [
+      { label: '开', value: 'on' },
+      { label: '关', value: 'off' },
+    ],
+  })
+  const num = (key, label) => ({
+    type: 'textField',
+    label,
+    bind: `data.${key}`,
+    value: String(cfg[key] ?? ''),
+  })
+  return {
+    v: 2,
+    type: 'stack',
+    title: '全部设置',
+    children: [
+      { type: 'text', text: `当前版本 ${panelVersion()}。保存后下一轮生效；总开关关掉后工具执行、自动提取和面板写入都会停下。`, tone: 'muted' },
+      {
+        type: 'form',
+        submit: 'save-settings',
+        submitLabel: '保存全部设置',
+        children: [
+          onOff('enabled', '总开关'),
+          onOff('autoInject', '自动注入'),
+          num('recallLimit', '每轮最多注入几条（1–10）'),
+          num('injectBudget', '注入文本字符上限（120–2000）'),
+          num('minScore', '词面命中门槛（0–20，只影响词面检索）'),
+          num('minQueryChars', '问题短于多少字不翻记忆（1–50）'),
+          num('expireDays', '自动淡忘天数（0 = 不淡忘，最多 3650）'),
+          num('archiveEvery', '每多少轮提醒归档（0 = 关，最多 100）'),
+          {
+            type: 'select',
+            label: '语义检索',
+            bind: 'data.semantic',
+            value: cfg.semantic === 'off' ? 'off' : 'auto',
+            options: [
+              { label: 'auto（有本地模型就用）', value: 'auto' },
+              { label: 'off（只用词面检索）', value: 'off' },
+            ],
+          },
+          num('semanticMinScore', '语义命中门槛（0.3–0.95，默认 0.5）'),
+          num('extractEvery', '自动提取：至少隔几轮（1–50）'),
+          num('extractMinChars', '自动提取：这句话短于多少字不提取（4–500）'),
+        ],
+      },
+      {
+        type: 'actions',
+        items: [
+          { label: '自动提取设置', action: 'open-extract-set' },
+          { label: '来源标签', action: 'open-sources' },
+          { label: '支持作者', action: 'open-support', icon: 'heart' },
+          { label: '反馈 / 评论', action: 'open-feedback', icon: 'feedback' },
+        ],
+      },
+      { type: 'actions', items: [{ label: '本地语义模型', action: 'open-model', icon: 'download' }] },
+      { type: 'actions', items: [{ label: '检查更新', action: 'check-update', icon: 'refresh' }] },
+      { type: 'actions', items: [{ label: '返回整理', action: 'page-back' }] },
     ],
   }
 }
@@ -1083,17 +1620,23 @@ function catsView() {
       action: { id: 'pick-cat', args: { cat: c.tag } },
     })
   }
+  const perPage = 50
+  const pages = Math.max(1, Math.ceil(items.length / perPage))
+  const page = Math.min(Math.max(0, ui.page), pages - 1)
+  const shown = items.slice(page * perPage, (page + 1) * perPage)
   return {
     v: 2,
     type: 'stack',
     children: [
-      { type: 'text', text: '点一个分类，就去「找」里按它筛。', tone: 'muted' },
+      { type: 'text', text: `点一个分类，就去「找」里按它筛。共 ${items.length} 项，第 ${page + 1}/${pages} 页。`, tone: 'muted' },
       items.length
-        ? { type: 'list', items: items.slice(0, 50) }
+        ? { type: 'list', items: shown }
         : { type: 'emptyState', title: '还没有分类', message: '在一条记忆的详情里加分类', icon: 'folder' },
       {
         type: 'actions',
         items: [
+          ...(page > 0 ? [{ label: '上一页', action: 'page-prev' }] : []),
+          ...(page + 1 < pages ? [{ label: `下一页 ${page + 2}/${pages}`, action: 'page-next' }] : []),
           { label: '返回整理', action: 'page-back' },
           // 「去记忆页」去掉了：底部 tab 里就有「记忆」，同一个动作不出现两次
 
@@ -1120,6 +1663,23 @@ function writeView() {
             bind: 'data.text',
             placeholder: '比如：家里的猫叫 jo，怕吹风机',
             multiline: true,
+            maxLength: EDIT_MAX_CHARS,
+          },
+          {
+            type: 'select',
+            label: '类型',
+            bind: 'data.kind',
+            value: 'fact',
+            options: [
+              { label: '长期事实 / 偏好 / 口径', value: 'fact' },
+              { label: '生活事件（进时间线与生活检索）', value: 'event' },
+            ],
+          },
+          {
+            type: 'textField',
+            label: '分类或来源标签（可选，逗号分隔）',
+            bind: 'data.tags',
+            placeholder: '插件 / 偏好 / 微信',
           },
         ],
       },
@@ -1132,7 +1692,10 @@ function injectView() {
   let snap = null
   let isInject = true
   try {
-    snap = JSON.parse(fs.readFileSync(path.join(memoDir(), 'last-inject.json'), 'utf8'))
+    snap = readLastInject(process.env, ui.sessionId)
+    // 另一个会话的全局兜底记录不能显示成这个会话的；当前会话还没记录就退回 last-search。
+    if (snap && ui.sessionId && snap.sessionId && snap.sessionId !== ui.sessionId) snap = null
+    if (!snap) throw new Error('no session snapshot')
   } catch {
     isInject = false
     try {
@@ -1152,13 +1715,21 @@ function injectView() {
   }
   const list = snap.injected || snap.hits || []
   const strength = (v) => (v >= 6 ? '强' : v >= 3 ? '中' : '弱')
+  const viaText =
+    snap.via === 'semantic'
+      ? '语义检索'
+      : snap.via === 'off'
+        ? '自动注入关闭'
+        : snap.via === 'skip'
+          ? '问题过短，未检索'
+          : '词面检索'
   return {
     v: 2,
     type: 'stack',
     children: [
       {
         type: 'text',
-        text: `${new Date(snap.ts).toLocaleString('zh-CN')}${isInject ? '' : '（旧记录：只记了检索）'}\n问的是：「${String(snap.query).slice(0, 40)}」${isInject ? `\n注入 ${list.length} 条 · 门槛 ${snap.threshold ?? '-'} · 门槛外 ${snap.below ?? 0} 条` : ''}`,
+        text: `${new Date(snap.ts).toLocaleString('zh-CN')}${isInject ? '' : '（旧记录：只记了检索）'}\n问的是：「${String(snap.query).slice(0, 40)}」${isInject ? `\n真正注入 ${list.length} 条 · ${viaText} · ${snap.threshold ?? '-'} 门槛 · 门槛外 ${snap.below ?? '-'} 条` : ''}`,
         tone: 'muted',
       },
       list.length
@@ -1169,7 +1740,7 @@ function injectView() {
             // 现在每条都能点开看原文：last-inject 里存了 id，详情页会去 notes 读全文。
             items: list.map((h) => ({
               title: String(h.text).slice(0, 26),
-              subtitle: `匹配：${strength(Number(h.score))}${h.id ? ' · 点开看全文' : ''}`,
+              subtitle: `匹配：${h.level || strength(Number(h.score))}${h.id ? ' · 点开看全文' : ''}`,
               ...(h.id ? { action: { id: 'open-note', args: { id: h.id } } } : {}),
             })),
           }
@@ -1181,7 +1752,7 @@ function injectView() {
 
 /**
  * 读向量缓存（同步）。面板查重靠它——不然只能用字面 2-gram 相似度，
- * 那玩意儿把「她住青山，学校在白鹭」和「她在青山上学」判成 0% 相似（措辞完全不同），
+ * 那玩意儿把「她住甲城，学校在乙湖」和「她在甲城上学」判成 0% 相似（措辞完全不同），
  * 又把两件不相干的事判成 60%（都在说"学校"）。向量才分得清语义。
  */
 function loadVecCache() {
@@ -1208,7 +1779,7 @@ function dupView() {
   const pairs = []
   if (vec) {
     // 阈值 0.90，和工具一致。实测 0.78 会出 270 组——bge 对生活叙事的余弦普遍偏高，
-    // 0.78 那一档里「奶奶算年龄差」和「天冷了让她多穿」都会进来，全是噪音。
+    // 0.78 那一档里「长辈年龄差」和「天气冷暖提醒」这类无关对都会进来，全是噪音。
     // 0.90 只剩个位数，每一组都值得看一眼。
     const items = notes.map((n) => ({ n, v: vec.get(n.id) })).filter((x) => x.v)
     for (let i = 0; i < items.length; i += 1) {
@@ -1219,8 +1790,8 @@ function dupView() {
         for (let k = 0; k < vec.dim; k += 1) s += a[k] * b[k]
         // 时间闸门：相隔超过 3 天的两条，只有在几乎逐字相同时才算重复。
         //
-        // 实测误报：10-01「又见了一次，她到青山站接我」和 07-04「那次见面，我 1 点半到青山站」
-        // 余弦 91%，但那是相隔 89 天的两次见面——都在说"见面/接我/青山站"而已。
+        // 实测误报：10-01「又见了一次，她到甲城站接我」和 07-04「那次见面，我 1 点半到甲城站」
+        // 余弦 91%，但那是相隔 89 天的两次见面——都在说"见面/接我/甲城站"而已。
         // 事件卡那边做过的标注实验结论一样：同一天 100% 是同一件事，隔 5~7 天只有 9%。
         const gap = Math.abs(sortTs(items[i].n) - sortTs(items[j].n)) / 86400000
         if (gap > 3 && s < 0.95) continue
@@ -1358,6 +1929,223 @@ const PROVIDERS = [
   { id: 'custom', name: '自定义', baseURL: '', model: '' },
 ]
 
+const SUPPORT_URL = 'https://github.com/Theicecold/dsh-go-memo'
+const AFDIAN_URL = 'https://afdian.com/a/zyllovelys'
+const FEEDBACK_URL = 'https://github.com/Theicecold/dsh-go-memo/issues'
+
+function panelVersion() {
+  try {
+    return String(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '')
+  } catch {
+    return ''
+  }
+}
+
+function isNewerVersion(latest, current) {
+  const a = String(latest || '').split('.').map((n) => parseInt(n, 10) || 0)
+  const b = String(current || '').split('.').map((n) => parseInt(n, 10) || 0)
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0)
+  }
+  return false
+}
+
+function modelSetupPaths() {
+  const dir = memoDir()
+  return {
+    dir,
+    log: path.join(dir, 'model-install.log'),
+    status: path.join(dir, 'model-install.json'),
+    exit: path.join(dir, 'model-install.exit'),
+  }
+}
+
+function readModelInstall() {
+  const { status } = modelSetupPaths()
+  try {
+    return JSON.parse(fs.readFileSync(status, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function modelInstallRunning(info) {
+  if (!info || !Number(info.pid)) return false
+  try {
+    process.kill(Number(info.pid), 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function supportSeen() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(memoDir(), 'support-seen.json'), 'utf8')).seen === true
+  } catch {
+    return false
+  }
+}
+
+function markSupportSeen() {
+  try {
+    fs.mkdirSync(memoDir(), { recursive: true })
+    fs.writeFileSync(path.join(memoDir(), 'support-seen.json'), JSON.stringify({ seen: true, at: Date.now() }) + '\n')
+  } catch {
+    /* 写不进去最多下次再看一次 */
+  }
+}
+
+// 第一个面板会话显示一次支持作者页；marked 后即使不点“继续”也不会在下次启动再弹。
+let supportPending = !supportSeen()
+
+function supportView(permanent = false) {
+  return {
+    v: 2,
+    type: 'stack',
+    title: permanent ? '支持作者' : '谢谢你用记忆本',
+    children: [
+      {
+        type: 'text',
+        text: permanent
+          ? '记忆本是完全免费、纯本地的插件。如果它帮到了你，可以点个 Star 或请作者喝瓶可乐；完全自愿，不影响任何功能。'
+          : '第一次打开记忆本，先谢谢你愿意试试它。这个插件免费、纯本地、不收集你的记忆；如果它帮到了你，可以点个 Star 或请作者喝瓶可乐，完全自愿。',
+        tone: 'muted',
+      },
+      {
+        type: 'list',
+        items: [
+          { title: '去 GitHub 点 Star', subtitle: '项目主页 · Theicecold/dsh-go-memo', icon: 'star', action: 'support-star' },
+          { title: '去爱发电支持作者', subtitle: '请作者喝瓶可乐，完全自愿', icon: 'heart', action: 'support-afdian' },
+          { title: '反馈 / 评论', subtitle: '通过 GitHub Issue 提交，或复制 / 存到本机', icon: 'feedback', action: 'open-feedback' },
+        ],
+      },
+      {
+        type: 'text',
+        text: '支持作者、反馈和评论以后一直在「全部设置」里，不会反复弹窗。',
+        tone: 'muted',
+      },
+      {
+        type: 'text',
+        text: '小贴士：长按我的回复 →「记到记忆本」；想让我一直记得关键的事，去 整理 → 常驻记忆 钉几条。',
+        tone: 'muted',
+      },
+      {
+        type: 'actions',
+        items: [
+          { label: permanent ? '返回设置' : '继续使用', action: permanent ? 'open-settings' : 'support-continue', icon: 'check' },
+        ],
+      },
+    ],
+  }
+}
+
+function feedbackView() {
+  return {
+    v: 2,
+    type: 'stack',
+    title: '反馈与评论',
+    children: [
+      {
+        type: 'text',
+        text: '写几句使用感受、评论或遇到的问题。默认打开 GitHub Issue 让你确认提交；没有 GitHub 账号可以复制内容或先存到本机。',
+        tone: 'muted',
+      },
+      {
+        type: 'form',
+        submit: 'feedback-submit',
+        submitLabel: '提交反馈',
+        children: [
+          {
+            type: 'textField',
+            label: '反馈或评论内容（最多 400 字）',
+            bind: 'data.feedback',
+            placeholder: '哪里好用、哪里不好用，或者遇到什么问题…',
+            multiline: true,
+            maxLength: 400,
+          },
+          {
+            type: 'select',
+            label: '提交方式',
+            bind: 'data.feedbackMethod',
+            value: 'github',
+            options: [
+              { label: '打开 GitHub Issue（会预填内容）', value: 'github' },
+              { label: '复制到剪贴板', value: 'copy' },
+              { label: '保存到本机', value: 'local' },
+            ],
+          },
+        ],
+      },
+      { type: 'actions', items: [{ label: '查看已有 Issue', action: 'feedback-list' }] },
+      { type: 'actions', items: [{ label: '返回', action: 'page-back' }] },
+    ],
+  }
+}
+
+/** 面板里所有 bind: data.* 控件的当前值。App 的 bind 会覆盖字面 value，
+ * 所以每次打开/跳转后必须把这些值推给 App，否则输入框和下拉会显示为空/“选择”。 */
+function formData() {
+  let cfg = {}
+  try {
+    cfg = loadConfig()
+  } catch {
+    cfg = {}
+  }
+  const api = cfg.extractApi || {}
+  const provider =
+    PROVIDERS.find((p) => p.baseURL && p.baseURL === api.baseURL)?.id || PROVIDERS[PROVIDERS.length - 1].id
+  const note = ui.openId ? findNote(ui.openId) : null
+  const editNote = ui.edit ? findNote(ui.edit) : null
+  return {
+    query: ui.query || '',
+    cat: ui.cat || 'all',
+    src: ui.src || 'all',
+    range: ui.range || 'all',
+    text: '',
+    kind: note ? noteKind(note) : 'fact',
+    tags: '',
+    tag: '',
+    removeTag: '',
+    editText: editNote ? String(editNote.text) : '',
+    provider,
+    baseURL: api.baseURL || '',
+    model: api.model || '',
+    apiKey: '',
+    sources: (cfg.eventSources || []).join('，'),
+    semanticQuery: ui.semanticQuery || '',
+    semanticResultText: ui.semanticResultText || '还没有结果。输入一句话后点「按意思找」。',
+    tagFrom: ui.tagFrom || '',
+    tagTo: ui.tagTo || '',
+    tagDelete: ui.tagDelete || '',
+    candText: ui.candText || '',
+    feedback: '',
+    feedbackMethod: 'github',
+    enabled: cfg.enabled === false ? 'off' : 'on',
+    autoInject: cfg.autoInject === false ? 'off' : 'on',
+    recallLimit: String(cfg.recallLimit ?? ''),
+    injectBudget: String(cfg.injectBudget ?? ''),
+    minScore: String(cfg.minScore ?? ''),
+    minQueryChars: String(cfg.minQueryChars ?? ''),
+    expireDays: String(cfg.expireDays ?? ''),
+    archiveEvery: String(cfg.archiveEvery ?? ''),
+    semantic: cfg.semantic === 'off' ? 'off' : 'auto',
+    semanticMinScore: String(cfg.semanticMinScore ?? ''),
+    extractEvery: String(cfg.extractEvery ?? ''),
+    extractMinChars: String(cfg.extractMinChars ?? ''),
+  }
+}
+
+/** 总开关关闭时，面板的写操作全部拒绝；设置页本身仍可用（要能重新打开）。 */
+function writesBlocked() {
+  try {
+    return loadConfig().enabled === false
+  } catch {
+    return false
+  }
+}
+const BLOCKED_TOAST = '记忆本总开关已关闭，请到「全部设置」开启'
+
 /** Key 脱敏：只露最后 4 位。不露完整 key 是因为面板要截图给人看的时候不能带出去。 */
 function maskKey(k) {
   const s = String(k || '')
@@ -1463,7 +2251,7 @@ function extractSetView() {
       })(),
       {
         type: 'text',
-        text: '外部 API 会把对话内容发出去。key 只存在本机 config.json，界面上只显示后四位。',
+        text: '外部 API 会把对话内容，以及最多 3 条相关旧记忆的片段一并发出。key 只存在本机，界面上只显示后四位。',
         tone: 'muted',
       },
       {
@@ -1515,10 +2303,14 @@ function candsView() {
     v: 2,
     type: 'stack',
     children: [
-      { type: 'text', text: `${pending.length} 条待确认。点开看完整内容，再决定收不收。`, tone: 'muted' },
+      {
+        type: 'text',
+        text: `${pending.length} 条待确认。点开看完整内容，再决定收不收。${pending.length > 50 ? '这里只列最近 50 条，处理一些后再来。' : ''}`,
+        tone: 'muted',
+      },
       {
         type: 'list',
-        items: pending.slice(0, 12).map((c) => {
+        items: pending.slice(0, 50).map((c) => {
           const cd = c.candidate || {}
           return {
             title: String(cd.text || '').slice(0, 30),
@@ -1527,6 +2319,19 @@ function candsView() {
           }
         }),
       },
+      ...(pending.some((c) => c.candidate?.action !== 'update')
+        ? [
+            {
+              type: 'actions',
+              items: [
+                {
+                  label: ui.confirm?.startsWith('cand-all-add:') ? '再点一次，收下全部新增' : '收下全部新增（不含更新）',
+                  action: 'cand-accept-all-add',
+                },
+              ],
+            },
+          ]
+        : []),
       back,
     ],
   }
@@ -1547,6 +2352,7 @@ function candView() {
   const cd = cand.candidate || {}
   const isUpdate = cd.action === 'update'
   const settled = cand.state !== 'pending'
+  const target = isUpdate ? readNotes().find((n) => n.id === cd.targetId && !n.deleted && !n.supersededBy) : null
   return {
     v: 2,
     type: 'stack',
@@ -1555,6 +2361,24 @@ function candView() {
         ? [{ type: 'callout', text: cand.state === 'accepted' ? '这条已经收进记忆库了。' : '这条已经丢弃了。', tone: cand.state === 'accepted' ? 'good' : 'info' }]
         : []),
       { type: 'text', text: String(cd.text || '') },
+      ...(!settled && !(isUpdate && !target)
+        ? [
+            {
+              type: 'form',
+              submit: 'cand-accept-edit',
+              submitLabel: isUpdate ? '改好并替换' : '改好并收下',
+              children: [
+                {
+                  type: 'textField',
+                  label: '先改内容再收下（可直接收原文就用下方按钮）',
+                  bind: 'data.candText',
+                  multiline: true,
+                  maxLength: EDIT_MAX_CHARS,
+                },
+              ],
+            },
+          ]
+        : []),
       {
         type: 'keyValue',
         items: [
@@ -1564,6 +2388,15 @@ function candView() {
         ],
       },
       ...(cd.tags?.length ? [{ type: 'text', text: `标签：${cd.tags.join(' / ')}`, tone: 'muted' }] : []),
+      ...(isUpdate && !settled
+        ? [
+            {
+              type: 'text',
+              text: target ? `将被替换：${String(target.text).slice(0, 160)}` : '要替换的目标记忆不存在，这条更新无法收下。',
+              tone: target ? 'muted' : 'warn',
+            },
+          ]
+        : []),
       ...(settled
         ? []
         : [
@@ -1575,8 +2408,10 @@ function candView() {
             {
               type: 'actions',
               items: [
-                { label: isUpdate ? '收下并替换' : '收下这条', action: 'cand-accept', icon: 'check' },
-                { label: '丢弃', action: 'cand-reject', icon: 'delete' },
+                ...(isUpdate && !target
+                  ? []
+                  : [{ label: isUpdate ? '收下并替换' : '收下这条', action: 'cand-accept', icon: 'check' }]),
+                { label: ui.confirm === `cand-reject:${cand.id}` ? '再点一次，丢弃' : '丢弃', action: 'cand-reject', icon: 'delete' },
               ],
             },
           ]),
@@ -1609,7 +2444,7 @@ function trashView() {
       // 把「没有批量恢复」也说明白：用户找不到那个按钮时，得知道是故意没有的
       {
         type: 'text',
-        text: '恢复要逐条来：点开看全文，再按两下确认。',
+        text: '恢复要逐条来：点开看全文，再按两下确认。被新版本取代的旧档不能单独恢复，只能查看或永久删除。',
         tone: 'muted',
       },
       back,
@@ -1629,7 +2464,10 @@ function trashGroupView() {
     .filter((n) => n.deleted && trashReason(n) === key)
     // 同组里按作废时间新的在前：刚删的通常就是刚想捞回来的
     .sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0))
-  const shown = dead.slice(0, 50) // list 上限 50 条
+  const perPage = 50
+  const pages = Math.max(1, Math.ceil(dead.length / perPage))
+  const page = Math.min(Math.max(0, ui.page), pages - 1)
+  const shown = dead.slice(page * perPage, (page + 1) * perPage) // list 上限 50 条
   const back = { type: 'actions', items: [{ label: '返回回收站', action: 'trash-groups', icon: 'archive' }] }
   if (dead.length === 0) {
     return {
@@ -1642,7 +2480,7 @@ function trashGroupView() {
     v: 2,
     type: 'stack',
     children: [
-      { type: 'text', text: `${TRASH_LABEL[key] || '回收站'} · ${dead.length} 条`, tone: 'muted' },
+      { type: 'text', text: `${TRASH_LABEL[key] || '回收站'} · ${dead.length} 条 · 第 ${page + 1}/${pages} 页`, tone: 'muted' },
       {
         type: 'list',
         items: shown.map((n) => ({
@@ -1651,15 +2489,22 @@ function trashGroupView() {
           action: { id: 'open-note', args: { id: n.id, ro: 1 } },
         })),
       },
-      ...(dead.length > shown.length
-        ? [{ type: 'text', text: `只列前 50 条，这组还有 ${dead.length - shown.length} 条更早的。`, tone: 'muted' }]
-        : []),
       {
         type: 'text',
-        text: '点一条看全文；要恢复就在那一页按「恢复这条」，再按一次确认。',
+        text:
+          key === 'superseded'
+            ? '这些是已被新版本取代的旧档：能查看或永久删除，不能直接恢复。'
+            : '点一条看全文；要恢复就在那一页按「恢复这条」，再按一次确认。',
         tone: 'muted',
       },
-      back,
+      {
+        type: 'actions',
+        items: [
+          ...(page > 0 ? [{ label: '上一页', action: 'page-prev' }] : []),
+          ...(page + 1 < pages ? [{ label: `下一页 ${page + 2}/${pages}`, action: 'page-next' }] : []),
+          { label: '返回回收站', action: 'trash-groups', icon: 'archive' },
+        ],
+      },
     ],
   }
 }
@@ -1685,6 +2530,20 @@ function editView() {
       children: [{ type: 'callout', text: '这条记忆找不到了', tone: 'warn' }, back],
     }
   }
+  if (String(note.text).length > EDIT_MAX_CHARS) {
+    return {
+      v: 2,
+      type: 'stack',
+      children: [
+        {
+          type: 'callout',
+          text: `这条有 ${String(note.text).length} 字，超过面板单次提交上限（${EDIT_MAX_CHARS} 字）。请让 AI 用 memo_update 改，避免提交被截断。`,
+          tone: 'warn',
+        },
+        back,
+      ],
+    }
+  }
   return {
     v: 2,
     type: 'stack',
@@ -1706,7 +2565,7 @@ function editView() {
             bind: 'data.editText',
             value: String(note.text),
             multiline: true,
-            maxLength: 2000,
+            maxLength: EDIT_MAX_CHARS,
           },
         ],
       },
@@ -1762,17 +2621,27 @@ function detailView() {
           ['分类', catTags.join(' / ') || '无'],
           ['来源', srcTags.join(' / ') || '—'],
           ['被参考', `${readHits()[note.id]?.c || 0} 次`],
+          ['常驻', note.pinned ? '是（每轮都会带给 AI）' : '否'],
           ['状态', note.deleted ? `已作废（${TRASH_LABEL[trashReason(note)]}）` : note.supersededBy ? '已被新版本取代' : '正常'],
         ],
       },
       // 回收站里的条目：先把「它在哪、为什么在、恢复怎么做」讲明白，
       // 否则用户看到「已作废」会以为是哪次操作把这条吞了。
-      ...(note.deleted
+      ...(note.deleted && !note.supersededBy
         ? [
             {
               type: 'callout',
               text: `这条在回收站里，归在「${TRASH_LABEL[trashReason(note)]}」这一组。恢复只放回这一条，得按两下确认。`,
               tone: 'info',
+            },
+          ]
+        : []),
+      ...(note.deleted && note.supersededBy
+        ? [
+            {
+              type: 'callout',
+              text: '这是已被新版本取代的旧版本，不能直接恢复，否则两个版本会同时有效。要找回内容，看当前版本或永久删除这条旧档。',
+              tone: 'warn',
             },
           ]
         : []),
@@ -1784,8 +2653,19 @@ function detailView() {
       // 不用先滑到页面最底去找。
       // 不写 style:'primary'——v2 里那个样式由 App 保留，写了会被忽略（检查器也会提示），
       // 这一行只有「改这条」一个按钮，本来就够显眼。
-      ...(canEdit && !ro
+      ...(canEdit && !ro && String(note.text).length <= EDIT_MAX_CHARS
         ? [{ type: 'actions', items: [{ label: '改这条', action: 'open-edit', icon: 'edit' }] }]
+        : []),
+      ...(canEdit && !ro && String(note.text).length > EDIT_MAX_CHARS
+        ? [{ type: 'text', text: `这条较长（${String(note.text).length} 字），超过面板提交上限，改正文请让 AI 用 memo_update。`, tone: 'muted' }]
+        : []),
+      ...(canEdit && !ro
+        ? [
+            {
+              type: 'actions',
+              items: [{ label: note.pinned ? '取消常驻' : '设为常驻', action: 'pin-note', icon: 'pin' }],
+            },
+          ]
         : []),
       // 旧版本被点进来时，给一条往新版本走的路；这也是「历史还在」的现场证据。
       // 措辞要分两种：留在库里的旧版是「留档」；被移进回收站的旧版现在从
@@ -1813,10 +2693,35 @@ function detailView() {
         : [
             {
               type: 'form',
+              submit: 'set-kind',
+              submitLabel: '保存类型',
+              children: [
+                {
+                  type: 'select',
+                  label: '这条属于',
+                  bind: 'data.kind',
+                  value: noteKind(note),
+                  options: [
+                    { label: '长期事实 / 偏好 / 口径', value: 'fact' },
+                    { label: '生活事件', value: 'event' },
+                  ],
+                },
+              ],
+            },
+            {
+              type: 'form',
               submit: 'add-tag',
               submitLabel: '加分类',
               children: [
                 { type: 'textField', label: '给这条加个分类', bind: 'data.tag', placeholder: '家人 / 工作 / 健康' },
+              ],
+            },
+            {
+              type: 'form',
+              submit: 'remove-tag',
+              submitLabel: '去掉这个分类/来源',
+              children: [
+                { type: 'textField', label: '要去掉的分类名', bind: 'data.removeTag', placeholder: '只写已存在的标签' },
               ],
             },
           ]),
@@ -1828,11 +2733,15 @@ function detailView() {
           // 但那是「逐条」的，没有一键恢复一组。
           ...(note.deleted
             ? [
-                {
-                  label: armed('restore') ? '再点一次，恢复这条' : '恢复这条',
-                  action: 'restore',
-                  icon: 'retry',
-                },
+                ...(note.supersededBy
+                  ? []
+                  : [
+                      {
+                        label: armed('restore') ? '再点一次，恢复这条' : '恢复这条',
+                        action: 'restore',
+                        icon: 'retry',
+                      },
+                    ]),
                 {
                   label: armed('purge') ? '再点一次，永久删除' : '永久删除（不可恢复）',
                   action: 'purge',
@@ -1859,6 +2768,11 @@ function detailView() {
 // ── 路由 ────────────────────────────────────────────────
 
 function route() {
+  // 第一次打开面板：先展示一次支持作者页；标过 seen 后不再出现。
+  if (supportPending && !ui.openId && !ui.sub && ui.tab === 'see' && !ui.query && ui.src === 'all') {
+    markSupportSeen()
+    return supportView(false)
+  }
   // 改正文是「详情之上的一层」：openId 还在（要读原句），但页面换成表单
   if (ui.openId && ui.edit === ui.openId) return editView()
   if (ui.openId) return detailView()
@@ -1888,6 +2802,34 @@ function route() {
         return bulkTagView() // 批量加标签的确认页（只在 bulk-tag-prepare 之后进）
       case 'sem':
         return semView()
+      case 'sources':
+        return sourcesView()
+      case 'settings':
+        return settingsView()
+      case 'support':
+        return supportView(true)
+      case 'feedback':
+        return feedbackView()
+      case 'semantic':
+        return semanticSearchView()
+      case 'tags':
+        return tagsView()
+      case 'conflicts':
+        return conflictsView()
+      case 'conflict':
+        return conflictDetailView()
+      case 'backups':
+        return backupsView()
+      case 'backup-detail':
+        return backupDetailView()
+      case 'health':
+        return healthView()
+      case 'pinned':
+        return pinnedView()
+      case 'model':
+        return modelSetupView()
+      case 'more':
+        return moreView()
       // 回顾的三个子页 + 时间轴的下一层
       case 'month':
         return monthView()
@@ -1930,11 +2872,21 @@ export function installPanel(ctx) {
   }
 
   const onSave = (scope) => {
-    const text = String(scope?.message?.text || scope?.text || '').trim()
+    const text = messageText(scope)
     if (text.length < MIN_NOTE_CHARS) return { toast: '这条太短了，没记' }
-    const saved = saveNewNote(text)
+    if (writesBlocked()) return { toast: BLOCKED_TOAST }
+    const saved = saveNewNote(text, {
+      kind: 'fact',
+      evidence: '长按回复保存',
+      session: scope?.sessionId || '',
+    })
     if (!saved) return { toast: '写入失败，稍后再试' }
-    return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已记到记忆本' }
+    focusSavedNote(saved.id)
+    const preview = String(text).replace(/\s+/g, ' ').slice(0, 18)
+    return {
+      toast: saved.duplicate ? `这条已在记忆本里：${preview}…` : `已记到记忆本：${preview}…`,
+      open: 'panel:memo',
+    }
   }
   try {
     ctx.dshGo.on('save-message', onSave)
@@ -1986,11 +2938,21 @@ export function installPanel(ctx) {
 
 function buildPanel() {
   const onSave = (scope) => {
-    const text = String(scope?.text || scope?.message?.text || '').trim()
+    const text = messageText(scope)
     if (text.length < MIN_NOTE_CHARS) return { toast: '这条太短了，没记' }
-    const saved = saveNewNote(text)
+    if (writesBlocked()) return { toast: BLOCKED_TOAST }
+    const saved = saveNewNote(text, {
+      kind: 'fact',
+      evidence: '长按回复保存',
+      session: scope?.sessionId || '',
+    })
     if (!saved) return { toast: '写入失败，稍后再试' }
-    return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已记到记忆本' }
+    focusSavedNote(saved.id)
+    const preview = String(text).replace(/\s+/g, ' ').slice(0, 18)
+    return {
+      toast: saved.duplicate ? `这条已在记忆本里：${preview}…` : `已记到记忆本：${preview}…`,
+      open: 'panel:memo',
+    }
   }
 
   // 换视图 / 打开页面时统一重置「只对上一页有意义」的状态，避免半截的二次确认、
@@ -2000,6 +2962,7 @@ function buildPanel() {
       // bulk 一起清：待确认的批量操作只能活一页，离开这一页就作废——
       // 免得用户在别的页面待了半天，回来一按「确认」改的还是一小时前那批。
       const go = (patch) => {
+        supportPending = false
         ui.confirm = ''
         ui.edit = ''
         ui.notice = null
@@ -2012,7 +2975,8 @@ function buildPanel() {
         // dupPair 不在这里清：进对比页时正是要带着它过去。
         // 由 setDupPair 显式管理——离开对比页的那些动作会自己把它设回 null。
         Object.assign(ui, patch)
-        return { refresh: true }
+        // bind 字段全部靠 data.* 驱动：跳转后顺手把当前值推回 App。
+        return { refresh: true, patch: formData() }
       }
   const setDupPair = (pair) => {
     ui.dupPair = pair
@@ -2020,9 +2984,37 @@ function buildPanel() {
   }
 
   return {
-    view: () => {
+    data: (scope, emit) => {
       try {
-        return route()
+        emit(formData())
+      } catch {
+        /* 面板数据失败不阻断渲染 */
+      }
+      return () => {}
+    },
+    view: (scope) => {
+      const sid = String(scope?.sessionId || '')
+      if (sid && ui.sessionId !== sid) {
+        if (ui.sessionId) Object.assign(ui, UI_DEFAULTS, { sessionId: sid })
+        else ui.sessionId = sid
+      }
+      try {
+        const view = route()
+        // 全局面板的强调色：让记忆本在系统默认的灰白里有一点自己的颜色。
+        if (view && view.v === 2) view.accent = 'violet'
+        // 根容器默认收紧：App 外面还有一层插件内容卡片，这里再留大边距会显得空。
+        // 只补没写过的字段，子页面自己指定的布局不动。
+        if (view && view.v === 2 && (view.type === 'stack' || view.type === 'row')) {
+          const rawStyle = view.style
+          const style = rawStyle && typeof rawStyle === 'object' && !Array.isArray(rawStyle) && !('$' in rawStyle) ? { ...rawStyle } : {}
+          if (!style.padding) style.padding = 'S'
+          if (!style.gap) style.gap = 'S'
+          // 二级/三级设置页也统一铺一层淡紫底色，否则只有首页和按钮有颜色。
+          // 用 root 自己的 card，不额外套容器。
+          if (!style.card) style.card = 'tinted'
+          view.style = style
+        }
+        return view
       } catch (error) {
         try {
           fs.appendFileSync(path.join(memoDir(), 'panel-error.log'), `[${new Date().toISOString()}] ${String(error?.stack || error)}\n`)
@@ -2041,11 +3033,12 @@ function buildPanel() {
       'save-message': onSave,
 
       // —— 四个顶层视图 ——
-      'open-see': () => go({ tab: 'see', sub: '', openId: '', page: 0, month: '' }),
+      'open-see': () => go({ tab: 'see', sub: '', openId: '', page: 0, month: '', query: '', cat: '', range: 'all' }),
       'open-find': () => go({ tab: 'find', sub: '', openId: '', page: 0, month: '' }),
       // 回顾不记 month：它自己就是时间轴，从哪儿进来都从月份总览开始
       'open-again': () => go({ tab: 'again', sub: '', openId: '', page: 0, month: '' }),
       'open-tidy': () => go({ tab: 'tidy', sub: '', openId: '', month: '' }),
+      'open-more': () => go({ sub: 'more', openId: '' }),
       // 旧版首页的「收起」，保留成回首页
       exit: () => go({ tab: 'see', sub: '', openId: '', page: 0, cat: '', query: '', range: 'all', month: '' }),
 
@@ -2063,7 +3056,7 @@ function buildPanel() {
 
       // —— 下层页面 ——
       'open-write': () => go({ sub: 'write', openId: '' }),
-      'open-cats': () => go({ sub: 'cats', openId: '' }),
+      'open-cats': () => go({ sub: 'cats', openId: '', page: 0 }),
       'open-dup': () => go({ sub: 'dup', openId: '' }),
       'open-extract-set': () => go({ sub: 'extract-set', candId: '' }),
       'pick-extract': (scope, event) => {
@@ -2074,28 +3067,38 @@ function buildPanel() {
           return { toast: '保存失败' }
         }
         // 选 api 但还没 key：直接跳去填
-        return { toast: mode === 'api' ? '已开启，记得填 API Key' : `已切到${mode === 'off' ? '关闭' : '宿主模型'}`, refresh: true }
+        return { toast: mode === 'api' ? '已开启，记得填 API Key' : `已切到${mode === 'off' ? '关闭' : '宿主模型'}`, refresh: true, patch: formData() }
       },
       'save-extract-api': (scope, event) => {
         const v = event?.value || {}
         try {
           // 换了服务商且用户没手动改地址/模型 → 用预设
-          const preset = PROVIDERS.find((p) => p.id === String(v.provider || ''))
+          const providerId = String(v.provider || '')
+          const preset = PROVIDERS.find((p) => p.id === providerId)
+          const current = loadConfig()
+          const curApi = current.extractApi || {}
+          const curProvider = PROVIDERS.find((p) => p.baseURL && p.baseURL === curApi.baseURL)?.id || 'custom'
+          const providerChanged = Boolean(providerId) && providerId !== curProvider
           const patch = { extractApi: {} }
           const baseURL = String(v.baseURL || '').trim()
           const model = String(v.model || '').trim()
-          if (baseURL) patch.extractApi.baseURL = baseURL
-          else if (preset && preset.baseURL) patch.extractApi.baseURL = preset.baseURL
-          if (model) patch.extractApi.model = model
-          else if (preset && preset.model) patch.extractApi.model = preset.model
+          const baseEdited = baseURL !== String(curApi.baseURL || '').trim()
+          const modelEdited = model !== String(curApi.model || '').trim()
+          const nextBase = providerChanged && preset?.baseURL && !baseEdited ? preset.baseURL : baseURL || preset?.baseURL || ''
+          const nextModel = providerChanged && preset?.model && !modelEdited ? preset.model : model || preset?.model || ''
+          if (nextBase) patch.extractApi.baseURL = nextBase
+          if (nextModel) patch.extractApi.model = nextModel
           if (String(v.apiKey || '').trim()) patch.extractApi.apiKey = String(v.apiKey).trim()
-          // 填了 key 但模式还是 off → 顺手切成 api，省一步
-          if (patch.extractApi.apiKey) patch.extract = 'api'
+          // 填 key 不再偷偷切换提取模式：外发会花 token/发内容，必须由用户明确点「外部 API」。
           saveConfigFile(patch, process.env)
         } catch (e) {
           return { toast: '保存失败：' + String(e?.message || e).slice(0, 30) }
         }
-        return { toast: '已保存', refresh: true }
+        return {
+          toast: String(v.apiKey || '').trim() ? 'Key 已保存；要外发请选「外部 API」' : '已保存',
+          refresh: true,
+          patch: formData(),
+        }
       },
       'test-api': () => {
         // 异步：面板渲染是同步的，所以后台跑、结果落盘，回来再看
@@ -2108,35 +3111,344 @@ function buildPanel() {
         } catch {
           return { toast: '清空失败' }
         }
-        return { toast: 'Key 已清空，自动提取已关闭', refresh: true }
+        return { toast: 'Key 已清空，自动提取已关闭', refresh: true, patch: formData() }
       },
       'open-cands': () => go({ sub: 'cands', candId: '' }),
       'open-cand': (scope, event) => {
         ui.candId = String(event?.value?.id || '')
+        try {
+          ui.candText = String(readCandidates().find((c) => c.id === ui.candId)?.candidate?.text || '')
+        } catch {
+          ui.candText = ''
+        }
         ui.sub = 'cand'
-        return { refresh: true }
+        return { refresh: true, patch: formData() }
+      },
+      'cand-accept-edit': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        const text = String(event?.value?.candText ?? '').trim()
+        if (text.length < MIN_NOTE_CHARS) return { toast: '写长一点，至少 4 个字' }
+        const r = acceptCandidate(ui.candId, process.env, { text })
+        if (r?.ok === false) return { toast: r.error || '按要求改的收下失败' }
+        if (!r) return { toast: '这条已经处理过了' }
+        ui.confirm = ''
+        ui.candId = ''
+        ui.candText = ''
+        ui.sub = 'cands'
+        return { toast: '已按修改后的内容收下', refresh: true }
+      },
+      'cand-accept-all-add': () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        let adds = []
+        try {
+          adds = readCandidates().filter((c) => c.state === 'pending' && c.candidate?.action !== 'update')
+        } catch {
+          adds = []
+        }
+        if (!adds.length) return { toast: '没有可批量收下的新增候选' }
+        const key = `cand-all-add:${adds.length}`
+        if (ui.confirm !== key) {
+          ui.confirm = key
+          return { toast: `再点一次：收下 ${adds.length} 条新增候选`, refresh: true }
+        }
+        let n = 0
+        for (const c of adds) {
+          const r = acceptCandidate(c.id, process.env)
+          if (r && r.ok !== false) n += 1
+        }
+        ui.confirm = ''
+        return { toast: `已收下 ${n} 条新增候选`, refresh: true }
       },
       'cand-accept': () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const r = acceptCandidate(ui.candId)
+        if (r?.ok === false) return { toast: r.error || '收下失败' }
         if (!r) return { toast: '这条已经处理过了' }
+        ui.confirm = ''
         ui.candId = ''
+        ui.candText = ''
         ui.sub = 'cands'
         return { toast: '已收进记忆库', refresh: true }
       },
       'cand-reject': () => {
-        setCandidateState(ui.candId, 'rejected')
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        if (ui.confirm !== `cand-reject:${ui.candId}`) {
+          ui.confirm = `cand-reject:${ui.candId}`
+          return { toast: '再点一次才丢弃', refresh: true }
+        }
+        if (!setCandidateState(ui.candId, 'rejected')) return { toast: '丢弃失败，稍后再试' }
+        ui.confirm = ''
         ui.candId = ''
         ui.sub = 'cands'
         return { toast: '已丢弃', refresh: true }
       },
-      'open-trash': () => go({ sub: 'trash', openId: '', trashGroup: '' }),
+      'open-trash': () => go({ sub: 'trash', openId: '', trashGroup: '', page: 0 }),
       // 进某一组：只带组名过去，不动数据。trashGroup 跟 sub 一起设，
       // 这样从条目详情返回时 page-back 只清 openId，还能回到这一组。
-      'open-trash-group': (scope, event) => go({ sub: 'trash-group', openId: '', trashGroup: String(event?.value?.g || '') }),
+      'open-trash-group': (scope, event) => go({ sub: 'trash-group', openId: '', page: 0, trashGroup: String(event?.value?.g || '') }),
       // 组内返回总览：显式清掉组名，否则下次点「回收站」还会落回上一组
       'trash-groups': () => go({ sub: 'trash', openId: '', trashGroup: '' }),
       'open-inject': () => go({ sub: 'inject', openId: '' }),
       'open-sem': () => go({ sub: 'sem', openId: '' }),
+      'open-sources': () => go({ sub: 'sources', openId: '' }),
+      'open-settings': () => go({ sub: 'settings', openId: '' }),
+      'save-sources': (scope, event) => {
+        const list = splitTagsInput(event?.value?.sources ?? scope?.args?.sources)
+        try {
+          saveConfigFile({ eventSources: list }, process.env)
+        } catch (e) {
+          return { toast: '保存失败：' + String(e?.message || e).slice(0, 30) }
+        }
+        return { toast: list.length ? '来源名单已保存' : '已恢复默认：微信', refresh: true, patch: formData() }
+      },
+      'save-settings': (scope, event) => {
+        const v = event?.value || {}
+        // 没提交的字段不要被误改成默认值；只有表单确实带了这一项才更新。
+        const patch = {}
+        if (v.enabled !== undefined) patch.enabled = v.enabled !== 'off'
+        if (v.autoInject !== undefined) patch.autoInject = v.autoInject !== 'off'
+        const labels = {
+          recallLimit: '每轮条数',
+          injectBudget: '注入字数',
+          minScore: '词面门槛',
+          minQueryChars: '最短问题',
+          expireDays: '淡忘天数',
+          archiveEvery: '归档提醒',
+          semanticMinScore: '语义门槛',
+          extractEvery: '提取间隔',
+          extractMinChars: '提取最短字数',
+        }
+        for (const [key, label] of Object.entries(labels)) {
+          const raw = String(v[key] ?? '').trim()
+          if (!raw) continue
+          const n = Number(raw)
+          if (!Number.isFinite(n)) return { toast: `${label}要填数字` }
+          patch[key] = n
+        }
+        if (v.semantic === 'auto' || v.semantic === 'off') patch.semantic = v.semantic
+        try {
+          saveConfigFile(patch, process.env)
+        } catch (e) {
+          return { toast: '保存失败：' + String(e?.message || e).slice(0, 30) }
+        }
+        return { toast: '设置已保存，下一轮生效', refresh: true, patch: formData() }
+      },
+      'open-support': () => go({ sub: 'support', openId: '' }),
+      'open-feedback': () => go({ sub: 'feedback', openId: '' }),
+      'open-semantic': () => go({ sub: 'semantic', openId: '', semanticResultText: '' }),
+      'semantic-search': (scope, event) => {
+        const q = String(event?.value?.semanticQuery ?? '').trim()
+        if (!q) return { toast: '先写一句想找什么' }
+        ui.semanticQuery = q
+        return {
+          pending: { label: '正在按意思找', timeoutMs: 30_000 },
+          result: async () => {
+            try {
+              const cfg = loadConfig()
+              const minCos = Math.min(0.95, Math.max(0.3, Number(cfg.semanticMinScore) || 0.5))
+              const hits = await recallSemantic(q, process.env, 6, {
+                minCos,
+                expireDays: cfg.expireDays,
+              })
+              if (!Array.isArray(hits)) {
+                const text = '本地语义模型不可用（需要 onnxruntime/tokenizers 和本地模型）。可以先用「按关键词搜」。'
+                ui.semanticResultText = text
+                return { toast: '语义模型不可用，请先用关键词搜', patch: { semanticResultText: text } }
+              }
+              if (!hits.length) {
+                const text = `没有达到语义门槛（${minCos}）的相近记忆。换个说法，或降低「语义命中门槛」。`
+                ui.semanticResultText = text
+                return { toast: '没有找到足够相近的记忆', patch: { semanticResultText: text } }
+              }
+              const lines = hits
+                .map((h, i) => {
+                  const pct = Math.round(Number(h.cos || 0) * 100)
+                  return `${i + 1}. ${pct}% · ${String(h.note?.text || '').slice(0, 80)} 〔${h.note?.id || ''}〕`
+                })
+                .join('\n')
+              ui.semanticResultText = lines
+              return { toast: `找到 ${hits.length} 条相近记忆`, patch: { semanticResultText: lines } }
+            } catch {
+              return { toast: '按意思找失败，请换种说法或改用关键词' }
+            }
+          },
+        }
+      },
+      'open-tags': () => go({ sub: 'tags', openId: '' }),
+      'merge-tags': (scope, event) => {
+        const v = event?.value || {}
+        const from = String(v.tagFrom ?? '').trim().slice(0, 12)
+        const to = String(v.tagTo ?? '').trim().slice(0, 12)
+        if (!from || !to) return { toast: '两个标签都写上' }
+        if (from === to) return { toast: '两个标签一样，不用合并' }
+        const key = `merge:${from}→${to}`
+        if (ui.confirm !== key) {
+          ui.tagFrom = from
+          ui.tagTo = to
+          ui.tagDelete = ''
+          ui.confirm = key
+          return { toast: `再点一次：把「${from}」并入「${to}」`, refresh: true, patch: formData() }
+        }
+        const r = mergeTags(from, to, process.env)
+        if (!r) return { toast: '合并失败，稍后再试' }
+        ui.confirm = ''
+        ui.tagFrom = ''
+        ui.tagTo = ''
+        return { toast: `已合并（${r.changed} 条）`, refresh: true, patch: formData() }
+      },
+      'delete-tag': (scope, event) => {
+        const tag = String(event?.value?.tagDelete ?? '').trim().slice(0, 12)
+        if (!tag) return { toast: '先写要删除的标签' }
+        const key = `delete:${tag}`
+        if (ui.confirm !== key) {
+          ui.tagDelete = tag
+          ui.tagFrom = ''
+          ui.tagTo = ''
+          ui.confirm = key
+          return { toast: `再点一次：从所有条目删除「${tag}」`, refresh: true, patch: formData() }
+        }
+        const r = deleteTag(tag, process.env)
+        if (!r) return { toast: '删除失败，稍后再试' }
+        ui.confirm = ''
+        ui.tagDelete = ''
+        return { toast: `已删除标签（${r.changed} 条）`, refresh: true, patch: formData() }
+      },
+      'open-conflicts': () => go({ sub: 'conflicts', openId: '', conflictKey: '' }),
+      'open-conflict': (scope, event) => {
+        const key = String(event?.value?.key || '')
+        if (!key) return { toast: '这对矛盾找不到了' }
+        return go({ sub: 'conflict', openId: '', conflictKey: key })
+      },
+      'back-conflicts': () => go({ sub: 'conflicts', openId: '', conflictKey: '' }),
+      'open-backups': () => go({ sub: 'backups', openId: '', backupFile: '', confirm: '' }),
+      'open-health': () => go({ sub: 'health', openId: '' }),
+      'open-pinned': () => go({ sub: 'pinned', openId: '' }),
+      'open-model': () => go({ sub: 'model', openId: '', confirm: '' }),
+      'install-model': () => {
+        if (semanticStatus().ready) return { toast: '语义模型已就绪' }
+        if (modelInstallRunning(readModelInstall())) return { toast: '正在安装，请稍后回这页看' }
+        if (ui.confirm !== 'model-install') {
+          ui.confirm = 'model-install'
+          return { toast: '再点一次：联网安装依赖和模型', refresh: true }
+        }
+        ui.confirm = ''
+        const paths = modelSetupPaths()
+        try {
+          fs.mkdirSync(paths.dir, { recursive: true })
+          try {
+            fs.unlinkSync(paths.exit)
+          } catch {}
+          fs.appendFileSync(paths.log, `\n[${new Date().toISOString()}] 开始安装本地语义模型\n`)
+          const fetchScript = fileURLToPath(new URL('../scripts/fetch-model.mjs', import.meta.url))
+          const cmd =
+            `(python3 -c 'import onnxruntime, tokenizers' 2>/dev/null || ` +
+            `python3 -m pip install --break-system-packages onnxruntime tokenizers || ` +
+            `python3 -m pip install --user onnxruntime tokenizers) && ` +
+            `node ${JSON.stringify(fetchScript)}; code=$?; echo $code > ${JSON.stringify(paths.exit)}; exit $code`
+          const fd = fs.openSync(paths.log, 'a')
+          let child
+          try {
+            child = spawn('bash', ['-c', cmd], {
+              detached: true,
+              stdio: ['ignore', fd, fd],
+              env: process.env,
+            })
+          } finally {
+            fs.closeSync(fd)
+          }
+          child.unref()
+          fs.writeFileSync(paths.status, JSON.stringify({ pid: child.pid, startedAt: Date.now() }) + '\n')
+          return { toast: '正在后台安装，稍后回这页看结果', refresh: true, patch: formData() }
+        } catch (error) {
+          return { toast: `启动安装失败：${String(error?.message || error).slice(0, 28)}` }
+        }
+      },
+      'pin-note': () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        const note = findNote(ui.openId)
+        if (!note) return { toast: '这条找不到了' }
+        const next = !note.pinned
+        const r = pinNote(ui.openId, next, process.env)
+        if (!r) return { toast: next ? '设为常驻失败（旧版本/回收站不能钉）' : '取消常驻失败' }
+        return { toast: next ? '已设为常驻：以后每轮都会带上' : '已取消常驻', refresh: true, patch: formData() }
+      },
+      'open-backup': (scope, event) => {
+        const file = String(event?.value?.file || '')
+        if (!file) return { toast: '这个备份找不到了' }
+        ui.backupFile = file
+        ui.confirm = ''
+        return go({ sub: 'backup-detail', openId: '' })
+      },
+      'backup-import': (scope, event) => {
+        const file = ui.backupFile
+        if (!file) return { toast: '先选一份备份' }
+        const key = `backup:${file}`
+        if (ui.confirm !== key) {
+          ui.confirm = key
+          return { toast: '再点一次才会覆盖导入', refresh: true }
+        }
+        try {
+          const r = importBackup(file, { env: process.env })
+          ui.confirm = ''
+          ui.backupFile = ''
+          return { toast: `已导入 ${r.notes} 条，建议重启内核`, ...go({ sub: 'backups', openId: '' }) }
+        } catch (e) {
+          return { toast: `导入失败：${String(e?.message || e).slice(0, 28)}` }
+        }
+      },
+      'check-update': () => {
+        const current = panelVersion()
+        return {
+          pending: { label: '正在检查更新', timeoutMs: 15_000 },
+          result: async (signal) => {
+            try {
+              const timeout = AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
+              const sig = signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal || timeout
+              const res = await fetch('https://registry.npmjs.org/dsh-go-memo/latest', {
+                signal: sig,
+                headers: { accept: 'application/json' },
+              })
+              if (!res.ok) throw new Error(`HTTP ${res.status}`)
+              const data = await res.json()
+              const latest = String(data?.version || '')
+              if (!latest) throw new Error('empty version')
+              if (isNewerVersion(latest, current)) {
+                return { toast: `有新版 ${latest}：请到 App 插件管理更新`.slice(0, 40) }
+              }
+              return { toast: `已是最新版本 ${current || '?'}`.slice(0, 40) }
+            } catch {
+              return { toast: '检查失败：网络或 npm 仓库不可用' }
+            }
+          },
+        }
+      },
+      'support-star': () => ({ link: SUPPORT_URL }),
+      'support-afdian': () => ({ link: AFDIAN_URL }),
+      'support-continue': () => {
+        supportPending = false
+        markSupportSeen()
+        return go({ tab: 'see', sub: '', openId: '', page: 0, query: '', cat: '', range: 'all' })
+      },
+      'feedback-list': () => ({ link: FEEDBACK_URL }),
+      'feedback-submit': (scope, event) => {
+        const v = event?.value || {}
+        const text = String(v.feedback || '').trim().slice(0, 400)
+        if (text.length < 4) return { toast: '写几句话再提交' }
+        const method = String(v.feedbackMethod || 'github')
+        if (method === 'copy') return { copy: text, toast: '反馈内容已复制', patch: formData() }
+        if (method === 'local') {
+          try {
+            fs.mkdirSync(memoDir(), { recursive: true })
+            fs.appendFileSync(path.join(memoDir(), 'feedback.jsonl'), JSON.stringify({ ts: Date.now(), text }) + '\n')
+          } catch {
+            return { toast: '保存失败，请改用复制' }
+          }
+          return { toast: '已保存到本机 feedback.jsonl', patch: formData() }
+        }
+        const title = encodeURIComponent('[反馈] 记忆本使用反馈')
+        const body = encodeURIComponent(`${text}\n\n---\n来自记忆本 dsh-go-memo 面板内反馈（可删）`)
+        return { link: `https://github.com/Theicecold/dsh-go-memo/issues/new?title=${title}&body=${body}` }
+      },
       // 重建 = 丢掉向量缓存，下一次检索自然会把缺的补齐。不在这儿同步跑，
       // 因为 415 条要 10 秒，面板动作是同步返回的，卡住就是白屏。
       'sem-rebuild': () => {
@@ -2153,6 +3465,8 @@ function buildPanel() {
         return { toast: '已清空，下次检索会自动重建', refresh: true }
       },
       'page-back': () => {
+        // 候选详情回候选列表，不要一路掉回整理页
+        if (ui.sub === 'cand') return go({ sub: 'cands', candId: '' })
         // 从对比页返回时回到重复列表，不是一路退回整理
         if (ui.dupPair) {
           ui.dupPair = null
@@ -2178,9 +3492,10 @@ function buildPanel() {
         Object.assign(ui, { edit: note.id, confirm: '', notice: null })
         // 预填靠这一下：输入框显示的是 data.editText，不推数据就是空框，
         // 用户就得自己重敲一遍原文——那样这个功能还不如不做。
-        return { patch: { editText: String(note.text) }, refresh: true }
+        return { patch: formData(), refresh: true }
       },
       'save-edit': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const v = event?.value || {}
         const text = String(v.editText ?? v.text ?? v.value ?? '').trim()
         const old = findNote(ui.edit || ui.openId)
@@ -2197,7 +3512,7 @@ function buildPanel() {
           id: result.note.id,
           text: '已改好。旧版本已留档，可在回收站外查到历史：原文没被覆盖，只标成「已被新版本取代」，检索只会返回你改完的这句。',
         }
-        return { toast: '已改好，旧版留档', patch: { editText: '' }, refresh: true }
+        return { toast: '已改好，旧版留档', patch: formData(), refresh: true }
       },
       'edit-cancel': () => go({ edit: '' }),
 
@@ -2211,6 +3526,11 @@ function buildPanel() {
       search: (scope, event) => {
         const v = event?.value || {}
         const patch = { tab: 'find', sub: '', page: 0 }
+        // 首页搜索表单只有 query + src；它提交时不能沿用搜索页里隐藏的分类/时间条件。
+        if (v.cat === undefined && v.range === undefined) {
+          patch.cat = ''
+          patch.range = 'all'
+        }
         if (v.query !== undefined) patch.query = String(v.query ?? '').trim()
         if (v.cat !== undefined) patch.cat = String(v.cat) === 'all' ? '' : String(v.cat)
         if (v.src !== undefined) patch.src = String(v.src) === 'all' ? 'all' : String(v.src)
@@ -2252,21 +3572,44 @@ function buildPanel() {
 
       // —— 写入与分类 ——
       'save-note': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const text = String(event?.value?.text ?? event?.value?.value ?? '').trim()
         if (text.length < MIN_NOTE_CHARS) return { toast: '写长一点，至少 4 个字' }
-        const saved = saveNewNote(text)
+        const saved = saveNewNote(text, {
+          kind: event?.value?.kind === 'event' ? 'event' : 'fact',
+          tags: splitTagsInput(event?.value?.tags),
+        })
         if (!saved) return { toast: '写入失败，稍后再试' }
         Object.assign(ui, { tab: 'see', sub: '', openId: '', confirm: '' })
-        return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已写入', refresh: true }
+        return { toast: saved.duplicate ? '这条已经在记忆本里了' : '已写入', refresh: true, patch: formData() }
       },
       'add-tag': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const tag = String(event?.value?.tag ?? event?.value?.value ?? '').trim().slice(0, 12)
         if (!tag) return { toast: '先写分类名' }
         if (!ui.openId) return { toast: '这条找不到了' }
         const r = addTags([ui.openId], tag, process.env)
         if (!r) return { toast: '写入失败，稍后再试' }
         if (!r.count) return { toast: '这条找不到了' }
-        return { toast: `已归入「${tag}」`, refresh: true }
+        return { toast: `已归入「${tag}」`, refresh: true, patch: formData() }
+      },
+      'remove-tag': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        const tag = String(event?.value?.removeTag ?? event?.value?.tag ?? event?.value?.value ?? '').trim().slice(0, 12)
+        if (!tag) return { toast: '先写分类名' }
+        if (!ui.openId) return { toast: '这条找不到了' }
+        const r = removeTag(ui.openId, tag, process.env)
+        if (!r) return { toast: '写入失败，稍后再试' }
+        if (!r.count) return { toast: '这条上没有这个标签' }
+        return { toast: `已去掉「${tag}」`, refresh: true, patch: formData() }
+      },
+      'set-kind': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
+        const kind = String(event?.value?.kind || '')
+        if (kind !== 'fact' && kind !== 'event') return { toast: '类型没选对' }
+        if (!ui.openId) return { toast: '这条找不到了' }
+        if (!setKind(ui.openId, kind, process.env)) return { toast: '保存失败，稍后再试' }
+        return { toast: kind === 'event' ? '已归入生活事件' : '已归入长期事实', refresh: true, patch: formData() }
       },
       // 批量加标签：分两步走。这一步只「准备」，一个字段都不写。
       // 冻结当下的 id 快照，交给确认页去说「将对 N 条生效」。
@@ -2280,6 +3623,7 @@ function buildPanel() {
       },
       // 确认页上的 confirm 只有一个动作 id：confirmed 为 true 才真的写。
       'bulk-tag-apply': (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const b = ui.bulk
         if (!b || !Array.isArray(b.ids) || !b.ids.length) return { toast: '这一步过期了，重新来一次' }
         if (!event?.value?.confirmed) return go({ sub: '' }) // 「先不做」= 回搜索页，什么都不改
@@ -2293,7 +3637,7 @@ function buildPanel() {
         const n = r.count
         // patch 顺手把输入框清空：不回清的话下次进来框里还留着「验收」，
         // 用户一点提交就又是一批，看着像上次没生效。
-        return { toast: `${n} 条已打上「${tag}」`, ...go({ sub: '' }), patch: { tag: '' } }
+        return { toast: `${n} 条已打上「${tag}」`, ...go({ sub: '' }) }
       },
       'bulk-cancel': () => go({ sub: '' }),
 
@@ -2302,6 +3646,7 @@ function buildPanel() {
       // 恢复也必须逐条确认：回收站里混着手滑删的和测试数据，
       // 「恢复这一组」那种一键批量上一轮已经明确不要了。
       forget: () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         if (!ui.openId) return { toast: '这条找不到了' }
         if (ui.confirm === `forget:${ui.openId}`) {
           const done = setDeleted(ui.openId, true, process.env)
@@ -2312,6 +3657,7 @@ function buildPanel() {
         return { refresh: true }
       },
       restore: (scope, event) => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const id = String(event?.value?.id || ui.openId || '')
         if (!id) return { toast: '这条找不到了' }
         // 只认当前详情页那一条：不带 id 的调用不能顺手套到别人身上
@@ -2326,6 +3672,7 @@ function buildPanel() {
         return { toast: '已恢复这一条', ...go({ openId: '' }) }
       },
       purge: () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         if (!ui.openId) return { toast: '这条找不到了' }
         if (ui.confirm !== `purge:${ui.openId}`) {
           ui.confirm = `purge:${ui.openId}`
@@ -2347,6 +3694,7 @@ function buildPanel() {
       },
       // 留 A 作废 B（B 是比较新的那条，通常留着更全的 A）
       'dup-drop': () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const p = ui.dupPair
         if (!p) return { toast: '先选一组' }
         if (!setDeleted(p.b, true, process.env)) return { toast: '作废失败，稍后再试' }
@@ -2356,6 +3704,7 @@ function buildPanel() {
       },
       // 留 B 作废 A（A 更旧、内容更少时选这个）
       'dup-drop-a': () => {
+        if (writesBlocked()) return { toast: BLOCKED_TOAST }
         const p = ui.dupPair
         if (!p) return { toast: '先选一组' }
         if (!setDeleted(p.a, true, process.env)) return { toast: '作废失败，稍后再试' }
@@ -2363,19 +3712,36 @@ function buildPanel() {
         ui.sub = 'dup'
         return { toast: '已作废 A，可在回收站恢复', refresh: true }
       },
+      'export-full': () => {
+        try {
+          const dir = exportDir()
+          fs.mkdirSync(dir, { recursive: true })
+          const now = new Date()
+          const p = (x) => String(x).padStart(2, '0')
+          const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}`
+          const file = path.join(dir, `memo-backup-${stamp}.json`)
+          const r = exportBackup(file, process.env)
+          return { toast: `已导出完整备份 ${r.counts.notes} 条 → ${file}`.slice(0, 40) }
+        } catch (error) {
+          return { toast: `导出失败：${String(error?.message || error).slice(0, 30)}` }
+        }
+      },
       export: () => {
-        const notes = readNotes().filter((n) => !n.deleted)
+        const notes = readNotes().filter((n) => !n.deleted && !n.supersededBy)
         const dir = exportDir()
-        const day = new Date().toISOString().slice(0, 10)
+        const now = new Date()
+        const p = (x) => String(x).padStart(2, '0')
+        const day = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}`
         try {
           fs.mkdirSync(dir, { recursive: true })
+          const file = path.join(dir, `memory-${day}.md`)
           fs.writeFileSync(
-            path.join(dir, `memory-${day}.md`),
+            file,
             `# 记忆本导出 ${day}\n\n` +
               notes.map((n) => `- [${dayStr(n.ts)}] ${String(n.text).trim()}${(n.tags || []).length ? `  #${n.tags.join(' #')}` : ''}`).join('\n') +
               '\n',
           )
-          return { toast: `已导出 ${notes.length} 条 → Download/DSH-Go/memory-${day}.md` }
+          return { toast: `已导出 ${notes.length} 条 → ${file}`.slice(0, 40) }
         } catch (error) {
           return { toast: `导出失败：${String(error?.message || error).slice(0, 40)}` }
         }

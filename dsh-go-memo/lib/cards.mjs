@@ -1,8 +1,8 @@
 // 事件卡：把「一件事被拆成几条流水」重新合成一张卡。
 //
 // 为什么要有这一层：
-//   生活记忆是流水式写入的，同一件事往往占 3~5 条（「回家跟家里人谈了」「后来一起吃饭」
-//   「家里人不抵触了」其实是同一天的一件事）。检索时这几条互相竞争注入名额，
+//   生活记忆是流水式写入的，同一件事往往占 3~5 条（同一天发生的几条流水，
+//   其实是在讲同一件事）。检索时这几条互相竞争注入名额，
 //   谁进来都只讲半件事。合成一张卡之后，命中一条就能看到整件事的脉络。
 //
 // 四个刻意的设计：
@@ -18,8 +18,7 @@
 // 0.10 版用「余弦 ≥0.72 直接并 / 0.60~0.72 且共享 ≥2 个实词才并」。实测 291 条有日期的
 // 记忆聚成 181 张卡，50 张多成员卡里有 194 个配对；逐对人工标注：
 //   同一件事 74 对（38.1%），同一个人但不同事 120 对（61.9%）。
-// 典型病例：c_93 把「她生日是 7-12」+「7-16 我从青山回家」+「7-16 回家谈了我们的事」
-// +「7-23 跟奶奶给弟弟看暑假班」串成一张 7-12~7-23 的卡。
+// 典型病例：c_93 把同一个人不同日期的几件无关小事，用一条共同词串成一张跨周卡。
 //
 // 把 194 对按「相隔几天」切开，串味的位置一眼可见：
 //   相隔 0 天：33 对，33 对都是同一件事（100%）
@@ -36,7 +35,7 @@
 //   · 隔 1~2 天：必须余弦 ≥cosNear，**并且**共享判别词（续写而不是同人不同事）
 //   · 隔 3 天以上：不并。0.10 版允许跨 7 天，那 44 对里 40 对是串味，收益抵不上损失。
 //
-// 判别词（anchor）= 在这一池里 df 很小的词（名字、地名、物件、非年份数字「3916」）。
+// 判别词（anchor）= 在这一池里 df 很小的词（名字、地名、物件、非年份数字「2200」）。
 // 它不单独当主判据 —— 实测 74 对真同事件里 41 对根本不含共享判别词（流水是改写过的），
 // 拿它当主判据会把召回砍掉一半。它只用来给「跨天续写」这档加保险。
 import fs from 'node:fs'
@@ -56,7 +55,7 @@ export const CARD_OPTS = {
   anchorDfMax: 6, // df ≤ 这个数的词算「判别词」
   anchorNeed: 1, // 跨天续写 / 同日低相似，至少要共享 1 个判别词
   // evidence 不参与判别词统计。它是导入时补的原话，里面有「原话」「那天」这类模板词，
-  // 实测会造出「我现」这种跨词边界的假判别词，把「奶奶担忧」和「她表态」硬拉到一起。
+  // 实测会造出跨词边界的假判别词，把两条无关的话硬拉到一起。
   // 打开只能多聚 1 条，代价是假合并，不划算。
   useEvidence: false,
   write: true, // 评测时关掉，别碰 cards.jsonl
@@ -70,28 +69,48 @@ function cardsFile(env) {
   return path.join(memoRoot(env), 'cards.jsonl')
 }
 
-/** 从正文里抠事件日期。抠不到返回 0（这类不进事件卡）。 */
+/** 校验并构造 UTC 日期。非法月/日（含 2 月 30 日）返回 0，不让 Date.UTC 自动滚到下个月。 */
+function utcDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return 0
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return 0
+  const ts = Date.UTC(year, month - 1, day)
+  const d = new Date(ts)
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return 0
+  return ts
+}
+
+// 简写日期后面跟这些量词时是数量/时长/折扣，不是“月-日”
+const QUANTITY_AFTER = /\s*(?:小时|分钟|秒钟|秒|天|周|个月|星期|岁|折|个|次|人|份|页|公斤|斤|克|米|公里|千米|元|块|万|千|百|升|毫升|%|％|℃|度|分|倍|层|楼|件|杯|碗|瓶|盒|包|本|张|只|条|双|套|台|辆|间|平|平方米|㎡)/
+
+/** 从正文里抠事件日期。抠不到或日期非法返回 0（这类不进事件卡）。 */
 export function eventDate(text) {
   const s = String(text || '')
-  // 2026-07-16 / 2026-7-6
+  const year = new Date().getFullYear()
+  // 2026-08-16 / 2026-7-6
   let m = s.match(/(20\d{2})-(\d{1,2})-(\d{1,2})/)
-  if (m) {
-    const [, y, mo, d] = m
-    return Date.UTC(Number(y), Number(mo) - 1, Number(d))
-  }
+  if (m) return utcDate(Number(m[1]), Number(m[2]), Number(m[3]))
   // 2026 年 2 月 13 日 / 2026 年 2 月
   m = s.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月(?:\s*(\d{1,2})\s*[日号])?/)
-  if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3] || 1))
+  if (m) return utcDate(Number(m[1]), Number(m[2]), Number(m[3] || 1))
   // 3 月 5 日 / 3月5号（年份取今年）
   m = s.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/)
-  if (m) return Date.UTC(new Date().getFullYear(), Number(m[1]) - 1, Number(m[2]))
+  if (m) return utcDate(year, Number(m[1]), Number(m[2]))
   // 只有年月：2026-11 / 2026 年 11 月 → 当作当月 1 号。
   m = s.match(/(20\d{2})[-年]\s*(\d{1,2})(?![-\d])/)
-  if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, 1)
-  // 2-20 这种简写（避免误吃 2026-02 里的 26-02）
-  m = s.match(/(?<![\d-])(\d{1,2})-(\d{1,2})(?![\d-])/)
-  if (m) return Date.UTC(new Date().getFullYear(), Number(m[1]) - 1, Number(m[2]))
+  if (m) return utcDate(Number(m[1]), Number(m[2]), 1)
+  // 2-20 这种简写（避免误吃 2026-02 里的 26-02，也避开 6-8 小时/折/个这类量词）
+  m = s.match(
+    new RegExp(`(?<![\\d-])(\\d{1,2})-(\\d{1,2})(?![\\d-])(?!${QUANTITY_AFTER.source})`),
+  )
+  if (m) return utcDate(year, Number(m[1]), Number(m[2]))
   return 0
+}
+
+/** 事件时间：优先用条目自带的 eTs（有限正数），缺失再解析正文日期。 */
+export function noteEventDate(note) {
+  const eTs = Number(note?.eTs)
+  if (Number.isFinite(eTs) && eTs > 0) return eTs
+  return eventDate(note?.text)
 }
 
 function readVecCache(env) {
@@ -119,7 +138,7 @@ const YEAR = /^(19|20)\d{2}$/
  * 关键词集合：正文（可选 evidence）里的 2-gram，加上**非年份的数字串**。
  *
  * 数字为什么必须留：0.10 版把纯数字全排掉了，理由是「2026」「08」几乎每条都有。
- * 但被一起排掉的是「3916」「11000」「1550」「40」——「房租 3916」和「工资 11000」
+ * 但被一起排掉的是「2200」「12000」「1850」「40」——「房租 2200」和「工资 12000」
  * 正是同一件事的铁证。正确做法是按 df 排，不是按「是不是数字」排。
  */
 function termSet(text) {
@@ -189,12 +208,12 @@ function titleOf(members) {
  */
 export function rebuildCards(env = process.env, override = {}) {
   const opts = { ...CARD_OPTS, ...(override || {}) }
-  const notes = readNotes(env).filter((n) => !n.deleted && noteKind(n) === 'event')
+  const notes = readNotes(env).filter((n) => !n.deleted && !n.supersededBy && noteKind(n) === 'event')
   const vecs = readVecCache(env)
   const dated = []
   let undated = 0
   for (const n of notes) {
-    const eTs = eventDate(n.text)
+    const eTs = noteEventDate(n)
     if (!eTs) {
       undated += 1
       continue
@@ -242,11 +261,11 @@ export function rebuildCards(env = process.env, override = {}) {
           (maxSim >= opts.cosSameLow && shared.length >= opts.anchorNeed)
       } else {
         // 跨天续写：余弦要明显更高，而且必须落在同一个判别词上。
-        // 这一步挡的就是「7-16 回家了」靠「青山/奶奶」蹭进「7-12 生日卡」。
+        // 这一步挡的就是无关条目靠共同高频词蹭进另一张事件卡。
         matched = maxSim >= opts.cosNear && shared.length >= opts.anchorNeed
         // 桥接闸门：跨天时还得跟卡内**另一条**也共享判别词。
-        // 不加这条会出这种事（实测）：生日卡靠「青山」吸进「回家」，再靠「奶奶」
-        // 把「弟弟暑假班」吸进来 —— 每一步都只跟一条有关，卡就越滚越远。
+        // 不加这条会出这种事（实测）：一张卡靠一个词吸进无关条目，再靠另一个词继续扩散，
+        // 每一步都只跟一条有关，卡就越滚越远。
         if (matched && c.members.length > 1) {
           const others = c.members.filter((_, i) => i !== bi)
           matched = others.some((m) => [...n.anchor].some((t) => m.anchor.has(t)))
@@ -311,7 +330,7 @@ export function loadCards(env = process.env) {
     const known = new Set(cards.flatMap((c) => c.members))
     const live = new Set(
       readNotes(env)
-        .filter((n) => !n.deleted && noteKind(n) === 'event')
+        .filter((n) => !n.deleted && !n.supersededBy && noteKind(n) === 'event')
         .map((n) => n.id),
     )
     // 成员集合必须跟当前记忆对得上，否则就是从旧状态派生的脏卡片
